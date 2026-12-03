@@ -79,7 +79,7 @@ class SeriesSPrefixTests(unittest.TestCase):
         (self.prefix / "drive_t").mkdir()
         (self.prefix / "dosdevices").mkdir()
         (self.prefix / "dosdevices/t:").symlink_to(self.prefix / "drive_t")
-        self.executable = root / "GTA6/game_scarlett_master.exe"
+        self.executable = root / "title/game_scarlett_master.exe"
         self.executable.parent.mkdir()
         self.executable.write_bytes(b"exe")
         self.executable.with_name("shaders.rpf").write_bytes(b"pack")

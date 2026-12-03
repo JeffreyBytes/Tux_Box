@@ -166,7 +166,7 @@ pub(super) unsafe extern "system" fn create_list_x(
     // Electra's compact DMA list at RVA 0x19849c3 selects the default node
     // with {COPY,0,0,0}. Both default and explicit node one target node zero.
     let valid_node = desc.node_mask == 1 || (compact && desc.node_mask == 0);
-    // GTA creates standard graphics lists with the console recording flags
+    // The profiled title creates standard graphics lists with the console recording flags
     // 0x6. The host owns the command stream storage in either mode.
     let supported_flags = desc.reserved1 == 0 || (!compact && desc.reserved1 == 6) || (extended && desc.reserved1 == 2);
     if !supported_queue_kind(desc.kind) || !supported_flags || !valid_node || desc.reserved3 != 0 {

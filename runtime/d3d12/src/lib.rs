@@ -62,7 +62,7 @@ const PROFILE_20002: [u32; 16] = [0x20002, 0, u32::MAX, 0, 0, 0, u32::MAX, u32::
 // DWORDs in the 0x20004 create-device record. D3D12 SDK 2.4 (the 26100 layout)
 // appends `AmplificationShaderIndirectArgsBufferSize` and
 // `AmplificationShaderPayloadBufferSize` at offsets 72 and 76 to the 72-byte
-// SDK 2.0 record. GTA6 1.0.2.1 zeroes both.
+// SDK 2.0 record. The profiled title (1.0.2.1) zeroes both.
 const RECORD_20004_DWORDS: usize = 20;
 // DWORDs the factory compares. A caller compiled against SDK 2.0 passes only 72
 // bytes, so bytes 72..80 lie outside its record and are never read: the two
@@ -71,7 +71,7 @@ const RECORD_20004_DWORDS: usize = 20;
 const RECORD_20004_COMPARED: usize = 18;
 // The 0x20004 wrapper sets the SDK version and three default-size fields.
 // Frosty's direct Xbox factory call also sets word 9 to one. Words 18 and 19
-// are the SDK 2.4 amplification-shader ring sizes, which GTA6 leaves zero.
+// are the SDK 2.4 amplification-shader ring sizes, which the profiled title leaves zero.
 const PROFILE_20004_DEFAULT: [u32; RECORD_20004_DWORDS] =
     [0x20004, 0, u32::MAX, 0, 0, 0, u32::MAX, u32::MAX, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
