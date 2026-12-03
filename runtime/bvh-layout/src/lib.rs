@@ -61,7 +61,8 @@ pub mod header {
     pub const NODES: usize = 13;
     /// Byte offset of the parent table: one node pointer for each block from
     /// `NODES` on, not positive for the root. A walk whose short stack
-    /// overflowed climbs back through it.
+    /// overflowed climbs back through it, from a box or from an instance
+    /// record its mask left out.
     pub const PARENTS: usize = 14;
     /// Triangle compression. Not read by the walks.
     pub const COMPRESSION: usize = 15;
@@ -86,7 +87,8 @@ pub mod record {
     pub const TO_OBJECT: usize = 16;
     /// Position of the instance in the title's array.
     pub const INDEX: usize = 28;
-    /// The record's own parent: instance records have no parent table entry.
+    /// The record's own parent, which a walk climbs to when it comes back from
+    /// the structure. The parent table holds it as well.
     pub const PARENT: usize = 29;
     /// The structure's compression word. Not read by the walks.
     pub const COMPRESSION: usize = 30;

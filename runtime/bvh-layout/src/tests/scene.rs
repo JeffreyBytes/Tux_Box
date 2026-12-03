@@ -210,13 +210,14 @@ fn walk(heap: &Heap, scene: u64, mut ray: Ray, mask: u32, stack: usize) -> (Opti
         if !dropped {
             return (best, climbs);
         }
-        // Climb. A leaf's `last` is the box that holds it.
+        // Climb. A leaf's `last` is the box that holds it. An instance the
+        // mask leaves out was never entered: the table holds its parent too.
         let parent = |base: u64, node: u32| {
             let first = header(base, header::NODES) >> 6;
             heap.word(base + u64::from(header(base, header::PARENTS)) + 4 * u64::from((node >> 3) - first))
         };
         let record = |node: u32| heap.word(scene + u64::from(node >> 3) * 64 + 4 * record::PARENT as u64);
-        let mut up = if last & 7 == INSTANCE { record(last) } else { parent(base, last) };
+        let mut up = parent(base, last);
         if up as i32 <= 0 && base != scene {
             (ray.origin, ray.direction, base) = (world.origin, world.direction, scene);
             last = instance;
@@ -497,13 +498,15 @@ fn trees_are_whole() {
         let mut pending = vec![(w[header::ROOT], NONE)];
         while let Some((pointer, parent)) = pending.pop() {
             let at = (pointer >> 3) as usize * 16;
+            let entry = table + ((pointer >> 3) - first) as usize;
+            assert!(entry < 16 * first as usize, "{count}: an entry past the table");
+            assert_eq!(w[entry], parent);
             if pointer & 7 == INSTANCE {
                 assert_eq!(w[at + record::PARENT], parent);
                 seen[w[at + record::INDEX] as usize] += 1;
                 continue;
             }
             assert_eq!(pointer & 7, BOX32);
-            assert_eq!(w[table + ((pointer >> 3) - first) as usize], parent);
             let mut used = 0;
             for slot in 0..4 {
                 let child = w[at + slot];

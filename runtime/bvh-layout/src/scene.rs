@@ -52,9 +52,15 @@ const BOX_BYTES: usize = 128;
 const RECORD_BYTES: usize = 4 * record::WORDS;
 const _: () = assert!(RECORD_BYTES == 2 * BLOCK && BOX_BYTES == 2 * BLOCK);
 
+/// Bytes of the parent table: an entry for each block of the box nodes and the
+/// instance records.
+fn parent_bytes(boxes: usize, records: usize) -> usize {
+    (4 * (boxes * BOX_BYTES + records * RECORD_BYTES) / BLOCK).next_multiple_of(BLOCK)
+}
+
 /// Bytes of the layout for `boxes` box nodes and `records` instance records.
 fn bytes(boxes: usize, records: usize) -> usize {
-    BLOCK + (8 * boxes).next_multiple_of(BLOCK) + boxes * BOX_BYTES + records * RECORD_BYTES
+    BLOCK + parent_bytes(boxes, records) + boxes * BOX_BYTES + records * RECORD_BYTES
 }
 
 /// The most a scene of this many instances can take.
@@ -251,13 +257,14 @@ pub fn write_scene(instances: &[Instance], mut structure: impl FnMut(u64) -> Opt
     let nodes = if leaves.is_empty() { Vec::new() } else { tree(&leaves) };
 
     let parents = BLOCK;
-    let boxes = parents + (8 * nodes.len()).next_multiple_of(BLOCK);
+    let boxes = parents + parent_bytes(nodes.len(), leaves.len());
     let records = boxes + nodes.len() * BOX_BYTES;
     let total = bytes(nodes.len(), leaves.len());
     let word = |n: usize| u32::try_from(n).expect("offsets in the node buffer fit in 32 bits");
     let pointer = |offset: usize, kind: u32| word(offset / BLOCK) << 3 | kind;
     let box_pointer = |i: usize| pointer(boxes + i * BOX_BYTES, BOX32);
     let record_pointer = |i: usize| pointer(records + i * RECORD_BYTES, INSTANCE);
+    let parent_entry = |node: u32| parents / 4 + (node >> 3) as usize - boxes / BLOCK;
 
     // A box's bounds, from its children: they follow their parents.
     let mut bounds = vec![Bounds::EMPTY; nodes.len()];
@@ -290,7 +297,7 @@ pub fn write_scene(instances: &[Instance], mut structure: impl FnMut(u64) -> Opt
     }
     for (i, node) in nodes.iter().enumerate() {
         if let Some(parent) = node.parent {
-            words[parents / 4 + 2 * i] = box_pointer(parent);
+            words[parent_entry(box_pointer(i))] = box_pointer(parent);
         }
         let at = (boxes + i * BOX_BYTES) / 4;
         for (slot, &child) in node.children.iter().enumerate() {
@@ -298,7 +305,10 @@ pub fn write_scene(instances: &[Instance], mut structure: impl FnMut(u64) -> Opt
                 Child::None => NONE,
                 Child::Box(b) => box_pointer(b),
                 Child::Instance(r) => {
+                    // In the record for a walk that comes back from its
+                    // structure, in the table for one whose mask left it out.
                     words[(records + r * RECORD_BYTES) / 4 + record::PARENT] = box_pointer(i);
+                    words[parent_entry(record_pointer(r))] = box_pointer(i);
                     record_pointer(r)
                 }
             };
