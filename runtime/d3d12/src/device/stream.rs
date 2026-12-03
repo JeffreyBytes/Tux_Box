@@ -567,6 +567,29 @@ pub(super) unsafe fn create(
         original[i] = Some((source, Some(stages.len())));
         stages.push(compiled);
     }
+    if let (Some((code, compiled)), Some(root), Some(field), Some(shader)) =
+        (original[5], guest_root, root_record, fields[5])
+        && original.iter().enumerate().all(|(stage, code)| stage == 5 || code.is_none())
+        && (compiled.is_some() || shader_cache::rootless_compute(code))
+    {
+        // SAFETY: both fields are aligned records inside the writable stream. Its root is live through creation.
+        let native = unsafe { ID3D12RootSignature::from_raw_borrowed(&*field) }.ok_or(E_POINTER)?;
+        if let Some((table, translation)) =
+            compute::stream_table(&device.native, root, native, code, compiled.is_some(), node_mask)?
+        {
+            if let Some(translated) = translation {
+                // SAFETY: the pipeline retains the root and stages holds the bytecode through creation.
+                unsafe {
+                    field.write(table.native.as_raw());
+                    shader.write(rectangle::bytecode(&translated));
+                }
+                original[5] = Some((code, Some(stages.len())));
+                stages.push(translated);
+                used_root = Some(table.layout.serialized().to_vec());
+            }
+            pipeline.reflected = Some(table);
+        }
+    }
     if let Some((code, compiled_idx)) = original[5] {
         pipeline.compute_threads = tuxbox_dxbc::shader_compute_threads(code)
             .or_else(|| compiled_idx.and_then(|index| tuxbox_dxbc::shader_compute_threads(&stages[index])));
@@ -608,35 +631,15 @@ pub(super) unsafe fn create(
             }
         }
     }
-    if let (Some((code, Some(_))), Some(root), Some(field)) = (original[5], guest_root, root_record)
-        && original.iter().enumerate().all(|(stage, code)| stage == 5 || code.is_none())
-        && let Ok(super::compute_table::TableLayout::Original(table)) = super::compute_table::reflected(
-            &device.native,
-            root,
-            super::compute_table::Program::Compute(code),
-            node_mask,
-        )
-    {
-        // Matching compute roots need their footprint too. Keep the actual
-        // native root already selected in the stream; do not rewrite it here.
-        // SAFETY: `field` is this stream's root field inside `storage`.
-        let raw = unsafe { field.read() };
-        // SAFETY: the root field holds the native root signature this stream already selected, alive for this
-        // call; `from_raw_borrowed` only borrows it before the clone takes a reference.
-        let native = unsafe { ID3D12RootSignature::from_raw_borrowed(&raw) }.ok_or(E_POINTER)?.clone();
-        let table = table.with_root(native, root);
-        static FIRST: std::sync::Once = std::sync::Once::new();
-        crate::diagnostics::log_once(&FIRST, || {
-            format!(
-                "created compute pipeline with {} reflected FSSM descriptor slots",
-                table.lengths.iter().map(|&v| u64::from(v)).sum::<u64>()
-            )
-        });
-        pipeline.reflected = Some(table);
-    }
     if let Some((code, Some(index))) = original[5]
-        && let Some(root) =
-            super::compute_scene::private_root(&device.native, code, &stages[index], guest_root, None, node_mask)?
+        && let Some(root) = super::compute_scene::private_root(
+            &device.native,
+            code,
+            &stages[index],
+            guest_root,
+            pipeline.reflected.as_ref().map(|t| &t.layout),
+            node_mask,
+        )?
     {
         if fields.iter().enumerate().any(|(i, field)| i != 5 && field.is_some()) {
             return Err(E_INVALIDARG.into());
@@ -658,6 +661,7 @@ pub(super) unsafe fn create(
         // SAFETY: `field` is the root field inside the writable `storage`, the guest's or the one appended
         // above.
         unsafe { field.write(root.native.as_raw()) };
+        used_root = Some(root.serialized.to_vec());
         pipeline.scene_root = Some(root);
     }
     let stencil_code;
@@ -749,17 +753,13 @@ pub(super) unsafe fn create(
     let compute_code = original[5]
         .and_then(|(_, translated)| translated.map(|index| &stages[index]))
         .filter(|code| crate::compile_gate::is_large(code.len()));
-    let root_source = if pipeline.scene_root.is_some() {
-        None
-    } else if let Some(table) = &pipeline.raster_table {
-        Some(&table.layout)
-    } else {
-        guest_root
-    };
-    let root_digest = root_source.map(|root| {
-        let payload = root.payload();
-        (pso_cache::fnv1a_64(payload), payload.len())
-    });
+    let root_source = pipeline.raster_table.as_ref().or(pipeline.reflected.as_ref()).map(|t| &t.layout).or(guest_root);
+    let root_digest = pipeline
+        .scene_root
+        .as_ref()
+        .map(|s| s.serialized.as_ref())
+        .or_else(|| root_source.map(|s| s.payload()))
+        .map(|bytes| (pso_cache::fnv1a_64(bytes), bytes.len()));
     let input_layout_offset = graphics_layout.map(|(_, offset)| offset);
     let mut dedup_key = if compute_code.is_none() && !stream_output && seen & (1 << 22) == 0 {
         // SAFETY: `output` holds the `size` stream bytes; every record and field pointer points into it, and

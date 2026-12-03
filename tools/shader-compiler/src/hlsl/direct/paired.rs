@@ -63,16 +63,16 @@ fn names(operand: &Opnd, mask: Mask) -> bool {
 
 impl Lowering<'_, '_> {
     /// The paired prologue (`paired_wave64::prologue`): EXEC covers the
-    /// console wave, the upper lanes past a part-wave group start outside it,
+    /// launched lanes of the console wave, the remaining lanes start outside it,
     /// and each lane's `v0`-`v2` continue the group's numbering.
     pub(super) fn paired_prologue(&mut self) -> Result<(), String> {
         let [x, y, z] = crate::hlsl::compute_group(self.em.ex);
         let threads = x * y * z;
-        let half = crate::hlsl::paired_wave64::HALF_WAVE;
-        let upper =
-            if crate::hlsl::paired_wave64::part_wave(threads) { (1u32 << (threads - half)) - 1 } else { u32::MAX };
-        let (all, upper) = (self.dx.i32(u32::MAX), self.dx.i32(upper));
-        self.body.set_initial(Reg::ExecLo, all);
+        // The physical wave always has 32 threads, even when fewer guest lanes launch.
+        let launch_mask = |lanes: u32| if lanes >= 32 { u32::MAX } else { (1u32 << lanes) - 1 };
+        let lower = self.dx.i32(launch_mask(threads));
+        let upper = self.dx.i32(launch_mask(threads.saturating_sub(32)));
+        self.body.set_initial(Reg::ExecLo, lower);
         self.body.set_initial(Reg::ExecHi, upper);
         let pair = self.lane_index(0);
         self.pair = Some(pair);
@@ -130,7 +130,7 @@ impl Lowering<'_, '_> {
         let [x, y, z] = crate::hlsl::compute_group(self.em.ex);
         let threads = x * y * z;
         let half = crate::hlsl::paired_wave64::HALF_WAVE;
-        [if crate::hlsl::paired_wave64::part_wave(threads) { half } else { threads / 2 }, 1, 1]
+        [(threads / 2).max(half), 1, 1]
     }
 
     /// This lane's bit of mask word `word`.

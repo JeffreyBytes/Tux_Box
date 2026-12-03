@@ -196,6 +196,19 @@ fn texture_size_from_descriptor_fields_for_the_gpu_check() {
     println!("BEGIN_HLSL\n{}\nEND_HLSL", translated.hlsl);
 }
 
+/// Capture standalone DXIL whose output registers hold the bound view's dimensions.
+#[test]
+fn direct_descriptor_size_for_the_gpu_check() {
+    use crate::hlsl::{DirectProbe, translate_compute_dxil, with_direct_probe};
+
+    let mut shader = sequence(&[]);
+    shader.psv_threads = Some([1, 1, 1]);
+    let probe = DirectProbe { outputs: vec![4, 5], stride: 2, ..Default::default() };
+    let dxil = with_direct_probe(probe, || translate_compute_dxil(&shader, false)).unwrap();
+    let hex: String = dxil.bytes.iter().map(|b| format!("{b:02x}")).collect();
+    println!("BEGIN_DIRECT\n{hex}\nEND_DIRECT");
+}
+
 const BUFFER: [u32; 2] = [0xf4080202, 0xfa000020]; // s_load_dwordx4 s[8:11], s[4:5], 0x20
 const READ: [u32; 2] = [0xe0300000, 0x80020000]; // buffer_load_dword v0, off, s[8:11], 0
 const LAST: u32 = 0x8103c10a; // s_add_i32 s3, s10, -1
@@ -235,14 +248,17 @@ fn a_buffer_asked_only_for_its_count_is_declared_for_the_query() {
 
 #[test]
 fn a_count_with_no_host_buffer_to_ask_is_refused() {
-    let refused = |ex: ShaderExtract| translate(&ex).err().expect("refused");
-    let expected = "buffer record count read from a descriptor with no one host buffer";
+    let refused = |ex: &ShaderExtract| {
+        let expected = "buffer record count read from a descriptor with no one host buffer";
+        assert!(translate(ex).err().expect("refused").contains(expected));
+        assert_eq!(crate::hlsl::translate_compute_dxil(ex, false).err().expect("direct refusal"), expected);
+    };
     // PSV names no buffer at t1.
-    assert!(refused(tabled(&[&BUFFER, &[LAST]])).contains(expected));
+    refused(&tabled(&[&BUFFER, &[LAST]]));
     // A structured buffer whose stride no record gives: the declared element is a guess.
     let mut guessed = tabled(&[&BUFFER, &[LAST], &READ]);
     guessed.resources = vec![crate::psv::PsvResource { res_type: 5, space: 0, lower: 1, upper: 1 }];
-    assert!(refused(guessed.clone()).contains(expected));
+    refused(&guessed);
     // With a reflected stride the element matches the program's record.
     guessed.fssm = fssm([0x300, 8, 1, 12, 0x404]);
     assert!(translate(&guessed).unwrap().hlsl.contains("sbuf1.GetDimensions(n0, st0);"));
@@ -288,6 +304,27 @@ fn buffer_record_counts_for_the_gpu_check() {
         text.push_str(&format!("//// {kind}\n{hlsl}\n"));
     }
     println!("BEGIN_HLSL\n{text}END_HLSL");
+}
+
+/// The direct program copies the queried count to v4 for the readback probe.
+#[test]
+fn direct_buffer_counts_for_the_gpu_check() {
+    use crate::hlsl::{DirectProbe, translate_compute_dxil, with_direct_probe};
+
+    println!("BEGIN_DIRECT");
+    for (kind, ty) in [("raw", 4), ("structured", 5), ("typed", 3)] {
+        let mut ex = tabled(&[&BUFFER, &[LAST, 0x7e08_020a]]); // v_mov_b32 v4, s10
+        ex.psv_threads = Some([1, 1, 1]);
+        ex.resources = vec![crate::psv::PsvResource { res_type: ty, space: 0, lower: 1, upper: 1 }];
+        if kind == "structured" {
+            ex.fssm = fssm([0x300, 8, 1, 12, 0x404]);
+        }
+        let probe = DirectProbe { outputs: vec![4], stride: 1, ..Default::default() };
+        let dxil = with_direct_probe(probe, || translate_compute_dxil(&ex, false)).unwrap();
+        let hex: String = dxil.bytes.iter().map(|b| format!("{b:02x}")).collect();
+        println!("//// {kind}\n{hex}");
+    }
+    println!("END_DIRECT");
 }
 
 /// v[54:57] = s[8:11]; s[12:15] = the first lane's v[54:57]: a waterfall's copy and read

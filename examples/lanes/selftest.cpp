@@ -3331,6 +3331,8 @@ void unordered_barrier(ID3D12GraphicsCommandList* list) {
     list->ResourceBarrier(1, &barrier);
 }
 
+#include "compute_heap_scene.h"
+
 // A bottom-level structure built singly with a size report, copied, and built
 // again through the batched call, all by way of the console's builder library.
 void ray_tracing_builder(ID3D12Device* device) {
@@ -6407,6 +6409,7 @@ constexpr Scenario scenarios[] = {
     {L"large-dispatch", large_dispatch},
     {L"late-pipeline", late_pipeline},
     {L"compute-heap-stride", compute_heap_stride},
+    {L"compute-heap-scene", compute_heap_scene},
     {L"raster-sampler-waterfall", raster_sampler_waterfall},
     {L"raster-depth-only", raster_depth_only},
 };
@@ -6477,7 +6480,7 @@ const wchar_t* const selftest_scenarios[] = {L"labels", L"queue-page-mappings", 
                                              L"bindless-raw-copy", L"bindless-raw-copy-reused",
                                              L"bindless-unwritten",
                                              L"raster-heap-stride", L"large-dispatch",
-                                             L"compute-heap-stride", L"late-pipeline",
+                                             L"compute-heap-stride", L"compute-heap-scene", L"late-pipeline",
                                              L"raster-sampler-waterfall", L"raster-depth-only"};
 const unsigned selftest_scenario_count = static_cast<unsigned>(std::size(selftest_scenarios));
 static_assert(std::size(selftest_scenarios) == std::size(scenarios));
@@ -6495,7 +6498,7 @@ std::string run_selftest(const wchar_t* requested, const wchar_t* adapter) {
         // also need the live compiler.
         // mesh-signature-none needs a host profile without mesh shaders.
         // branch-chain's compile can outlast the default pipeline deadline.
-        if (all && (!std::wcscmp(scenario.name, L"mesh-signature-none") || !std::wcscmp(scenario.name, L"branch-chain") || !std::wcscmp(scenario.name, L"wave64-shader") || !std::wcscmp(scenario.name, L"mixed-lane") || !std::wcscmp(scenario.name, L"raster-heap-stride") || !std::wcscmp(scenario.name, L"large-dispatch") || !std::wcscmp(scenario.name, L"compute-heap-stride") || !std::wcscmp(scenario.name, L"late-pipeline") || !std::wcscmp(scenario.name, L"raster-sampler-waterfall") || !std::wcscmp(scenario.name, L"raster-depth-only") || !std::wcsncmp(scenario.name, L"mesh-sampler", 12) || !std::wcsncmp(scenario.name, L"mesh-direct-indexed", 20) || !std::wcsncmp(scenario.name, L"mesh-heap-", 10) || !std::wcsncmp(scenario.name, L"bindless-", 9)))
+        if (all && (!std::wcscmp(scenario.name, L"mesh-signature-none") || !std::wcscmp(scenario.name, L"branch-chain") || !std::wcscmp(scenario.name, L"wave64-shader") || !std::wcscmp(scenario.name, L"mixed-lane") || !std::wcscmp(scenario.name, L"raster-heap-stride") || !std::wcscmp(scenario.name, L"large-dispatch") || !std::wcscmp(scenario.name, L"compute-heap-scene") || !std::wcscmp(scenario.name, L"compute-heap-stride") || !std::wcscmp(scenario.name, L"late-pipeline") || !std::wcscmp(scenario.name, L"raster-sampler-waterfall") || !std::wcscmp(scenario.name, L"raster-depth-only") || !std::wcsncmp(scenario.name, L"mesh-sampler", 12) || !std::wcsncmp(scenario.name, L"mesh-direct-indexed", 20) || !std::wcsncmp(scenario.name, L"mesh-heap-", 10) || !std::wcsncmp(scenario.name, L"bindless-", 9)))
             continue;
         if (all && (!std::wcscmp(scenario.name, L"raster-table-constants") || !std::wcscmp(scenario.name, L"raster-vertex-constants") || !std::wcsncmp(scenario.name, L"descriptor-tail", 15) || !std::wcsncmp(scenario.name, L"mesh-descriptor-", 16))) continue;
         const auto name = narrow(scenario.name);

@@ -7,34 +7,19 @@ use crate::hlsl::FieldRead;
 use tuxbox_dxil::module::{Attr, BinOp, Instruction, Predicate, Type, Value};
 
 impl Lowering<'_, '_> {
-    /// The words the HLSL wrote for descriptor load `i`, as it recorded them.
+    /// Write the pointer base and the resource fields resolved for this load.
     pub(super) fn field_reads(&mut self, i: usize, block: usize) -> Result<usize, String> {
         let em = self.em;
-        let reads = em.field_reads.get(&i).map_or(&[][..], Vec::as_slice);
-        // A buffer read through its address whose descriptor got no zero base
-        // is a scene (`bvh_node`).
-        let pointed = em.dsel_loads.get(&i).is_some_and(|&(_, id)| em.pointer_loads.values().any(|d| *d == id));
-        if pointed && !reads.iter().any(|r| matches!(r, FieldRead::ZeroBase { .. })) {
-            // A title scene: its offset in the console-format buffer, then 0.
-            let Some(&(first, id)) = em.dsel_loads.get(&i) else {
-                return Err("direct: scene base without its load".into());
-            };
-            let Some(crate::hlsl::Res::Raw(slot, false)) = em.pointer_views.get(&id).copied() else {
-                return Err("direct: a pointer view without its base words".into());
-            };
-            let first = u8::try_from(first).map_err(|_| "direct: scene base register")?;
-            let base = self.scene_base(block, slot & !crate::hlsl::bvh_node::SCENE);
+        if let Some((first, scene)) = em.pointer_base(i) {
+            let first = u8::try_from(first).map_err(|_| "direct: pointer base register")?;
             let zero = self.dx.i32(0);
+            let base = scene.map_or(zero, |slot| self.scene_base(block, slot));
             self.scalar_word(block, first, 0, base)?;
             self.scalar_word(block, first, 1, zero)?;
         }
-        for &read in reads {
+        let Some(reads) = em.field_reads.get(&i) else { return Ok(block) };
+        for read in reads.clone()?.into_iter().flatten() {
             match read {
-                FieldRead::ZeroBase { first } => {
-                    let zero = self.dx.i32(0);
-                    self.scalar_word(block, first, 0, zero)?;
-                    self.scalar_word(block, first, 1, zero)?;
-                }
                 FieldRead::TextureSize { first, uav, slot, dim } => {
                     let (handle, _) = self.image_handle(slot, uav, dim)?;
                     let zero = self.dx.i32(0);

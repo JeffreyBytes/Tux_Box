@@ -42,7 +42,7 @@ impl PreparedStage<'_> {
         stencil_target: Option<u32>,
         lane_read_failed: &mut bool,
     ) -> Result<Translated, String> {
-        let mut direct = self.lower();
+        let direct = self.lower();
         let Self {
             mut em,
             profile,
@@ -71,7 +71,6 @@ impl PreparedStage<'_> {
                 *lane_read_failed = true;
             }
         })?;
-        crate::hlsl::direct::after_emission(&em, &mut direct);
         crate::hlsl::note_direct(&direct);
         // Each guarded VGPR write would otherwise be its own branch. The region
         // closes before anything other than pure register arithmetic, and pure

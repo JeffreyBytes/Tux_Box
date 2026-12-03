@@ -511,6 +511,60 @@ def heap_stride_compute_shader():
     ])
 
 
+def heap_scene_shader():
+    """Read the minimum x bound and intersect the root of the selected scene."""
+    code = [
+        0xb0140003,                  # s_movk_i32 s20, 0x3
+        0x8f158514,                  # s_lshl_b32 s21, s20, 5
+        0xf4080601, 0x2a000000,      # s_load_dwordx4 s[24:27], s[2:3], s21
+        0xbf8cc07f,                  # s_waitcnt lgkmcnt(0)
+        0xf420050c, 0xfa000000,      # s_buffer_load_dword s20, s[24:27], 0x0
+        0xbf8cc07f,                  # s_waitcnt lgkmcnt(0)
+        0x8f158514,                  # s_lshl_b32 s21, s20, 5
+        0xf4080201, 0x2a000000,      # s_load_dwordx4 s[8:11], s[2:3], s21
+        0xbf8cc07f,                  # s_waitcnt lgkmcnt(0)
+        0x8709ff09, 0x0000ffff,      # s_and_b32 s9, s9, 0xffff
+        0x908c8808,                  # s_lshr_b64 s[12:13], s[8:9], 8
+        0xbe8d0380,                  # s_mov_b32 s13, 0
+        0x8f90880c,                  # s_lshl_b64 s[16:17], s[12:13], 8
+        0xf4000488, 0xfa000010,      # s_load_dword s18, s[16:17], 0x10
+        0xf40004c8, 0xfa000030,      # s_load_dword s19, s[16:17], 0x30
+        0xbf8cc07f,                  # s_waitcnt lgkmcnt(0)
+        0xbf068013,                  # s_cmp_eq_u32 s19, 0
+        0x85131387,                  # s_cselect_b32 s19, 7, s19
+        0x7e300213,                  # v_mov_b32_e32 v24, s19
+        0x7e0e02ff, 0x41200000,      # v_mov_b32_e32 v7, 0x41200000
+        0x7e0202ff, 0x40880000,      # v_mov_b32_e32 v1, 0x40880000
+        0x7e0402ff, 0x3e800000,      # v_mov_b32_e32 v2, 0x3e800000
+        0x7e0602f3,                  # v_mov_b32_e32 v3, -1.0
+        0x7e080280,                  # v_mov_b32_e32 v4, 0
+        0x7e0a0280,                  # v_mov_b32_e32 v5, 0
+        0x7e0c02f2,                  # v_mov_b32_e32 v6, 1.0
+        0x7e1002ff, 0x7f800000,      # v_mov_b32_e32 v8, 0x7f800000
+        0x7e1202ff, 0x7f800000,      # v_mov_b32_e32 v9, 0x7f800000
+        0x7e1402f2,                  # v_mov_b32_e32 v10, 1.0
+        0xbe8e0380,                  # s_mov_b32 s14, 0
+        0xbe8f0380,                  # s_mov_b32 s15, 0
+        0xf1989f07, 0x00031e18, 0x03020107, 0x08060504, 0x00000a09,  # image_bvh_intersect_ray v[30:33], [v24, v7, v1, v2, v3, v4, v5, v6, v8, v9, v10], s[12:15]
+        0xbf8c3f70,                  # s_waitcnt vmcnt(0)
+        0xb014006e,                  # s_movk_i32 s20, 0x6e
+        0x8f158514,                  # s_lshl_b32 s21, s20, 5
+        0xf4080601, 0x2a000000,      # s_load_dwordx4 s[24:27], s[2:3], s21
+        0xbf8cc07f,                  # s_waitcnt lgkmcnt(0)
+        0x34120083,                  # v_lshlrev_b32_e32 v9, 3, v0
+        0x7e080212,                  # v_mov_b32_e32 v4, s18
+        0xe0701000, 0x80060409,      # buffer_store_dword v4, v9, s[24:27], 0 offen
+        0xe0701004, 0x80061e09,      # buffer_store_dword v30, v9, s[24:27], 0 offen offset:4
+        0xbf810000,                  # s_endpgm
+    ]
+    info = bytearray(48)
+    info[24] = 5
+    struct.pack_into("<3I", info, 36, 64, 1, 1)
+    return stage_container(0x50060, image(7, code, [(5, 0, 1, 0, 2)]), [
+        (b"SFI0", struct.pack("<Q", 1 << 25)), (b"PSV0", pack([48]) + info + pack([0])),
+    ])
+
+
 # The `late-pipeline` program: each of 64 threads runs its index through a
 # chain of LATE_STEPS dependent `v_xor_b32`, `v_mul_u32_u24` and
 # `v_add_nc_u32` with literals, which DXC cannot fold, and stores the result as
@@ -590,6 +644,7 @@ def header():
             + f"constexpr unsigned group_shader_mark = {GROUP_MARK:#x};\n"
             + declaration("root_shader", root_shader(0x40)) + declaration("root_refused_shader", root_shader(0xA0))
             + f"constexpr unsigned root_shader_expected = {ROOT_EXPECTED:#x};\n"
+            + declaration("compute_heap_scene_shader", heap_scene_shader())
             + declaration("compute_heap_stride_shader", heap_stride_compute_shader())
             + f"constexpr unsigned compute_heap_stride_input_slot = {HEAP_STRIDE_INPUT_SLOT}u, compute_heap_stride_output_slot = {HEAP_STRIDE_OUTPUT_SLOT}u;\n"
             + f"constexpr unsigned compute_heap_stride_bytes = {HEAP_STRIDE_RECORD_BYTES}u, compute_heap_stride_records = {HEAP_STRIDE_THREADS}u;\n"

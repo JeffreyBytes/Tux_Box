@@ -14,6 +14,11 @@ pub(super) enum Flow {
     End,
 }
 
+/// Maximum number of rounds allowed by a guarded back edge.
+pub(super) fn iteration_limit(em: &Emitter) -> u32 {
+    if em.paired { crate::hlsl::paired_wave64::PAIRED_ITERATION_LIMIT } else { crate::loop_guard::cap(em.ex.stage) }
+}
+
 /// How instruction `index` passes control on. A back edge whose loop has no
 /// proven bound carries a hang budget that can end the loop.
 pub(super) fn flow(em: &Emitter, index: usize) -> Result<Flow, String> {

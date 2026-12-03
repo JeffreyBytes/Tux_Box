@@ -185,6 +185,7 @@ pub(super) fn translate(
     em.mesh_bindings = bindings;
     em.resolve_resources()?;
     em.resolve_structured_strides();
+    em.prepare_field_reads();
     if let Some(mesh) = &em.mesh_bindings {
         for &(slot, space, count) in mesh.constants.values() {
             if em.binding_spaces.insert((2, slot), space).is_some_and(|prior| prior != space) {

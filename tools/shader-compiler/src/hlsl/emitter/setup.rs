@@ -51,6 +51,8 @@ impl<'a> Emitter<'a> {
             pointer_data: BTreeMap::new(),
             pointer_views: BTreeMap::new(),
             bvh_heap: false,
+            has_bvh_test: insns.iter().any(|i| i.enc == Enc::Mimg && matches!(i.op, 230 | 231)),
+            heap_scene_loads: BTreeSet::new(),
             lane_slot_facts: std::cell::OnceCell::new(),
             heap_index_reads: BTreeSet::new(),
             waterfall_lane_reads: BTreeSet::new(),

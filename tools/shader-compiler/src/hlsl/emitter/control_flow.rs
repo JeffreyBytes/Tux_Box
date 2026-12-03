@@ -1,9 +1,7 @@
 //! Structured branches and loops, and the block dispatcher.
 use super::*;
 use crate::hlsl::coverage;
-
-// A runaway-translation ceiling, not a measured bound on valid guest work.
-const PAIRED_ITERATION_LIMIT: u32 = 1 << 24;
+use crate::hlsl::paired_wave64::PAIRED_ITERATION_LIMIT;
 
 impl<'a> Emitter<'a> {
     /// Control flow.

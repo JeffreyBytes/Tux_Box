@@ -34,6 +34,10 @@ fn split_exec_wave64_row_scan_selects_exact_paired_execution() {
             let actual = translate(&shader).expect("preserve the scan's per-instruction semantics with paired waves");
             assert_eq!(actual.required_wave_size, Some(32));
             assert_eq!(actual.hlsl, expected.hlsl);
+            let paired = expected.direct.unwrap();
+            for wave32_host in [false, true] {
+                assert_eq!(translate_compute_dxil(&shader, wave32_host).unwrap().bytes, paired);
+            }
         }
     }
 }
@@ -88,5 +92,26 @@ fn interleaved_loops_without_a_group_barrier_select_paired_execution() {
         assert_eq!(actual.hlsl, translate_paired_wave64(&shader).unwrap().hlsl);
     }
     let barrier = [&[0xbf8a0000], INTERLEAVED, SCAN].concat(); // s_barrier on the straight path.
-    assert!(!takes_over(&shader(128, &barrier), reason));
+    let shader = shader(128, &barrier);
+    assert!(!takes_over(&shader, reason));
+    assert!(translate_compute_dxil(&shader, false).is_err());
+}
+
+#[test]
+fn a_paired_barrier_loop_requires_a_group_uniform_trip_count() {
+    // s33=0; head: s_barrier; s33+=1; compare s33 with 2; repeat until equal.
+    let words = [0xbea10380, 0xbf8a0000, 0x81218121, 0xbf068221, 0xbf84fffc, 0xbf810000];
+    let safe = |code: &[u32]| barriers_on_straight_path(&disassemble(&shader(128, code).isa));
+    assert!(safe(&words));
+    for (at, op) in [(0, 0xbea10306), (2, 0x81210621), (3, 0xbf060721), (4, 0xbf88fffc)] {
+        let mut changed = words;
+        changed[at] = op;
+        assert!(!safe(&changed));
+    }
+    // A wave-dependent entrance that bypasses initialization, or the barrier.
+    assert!(!safe(&[&[0xbf880001][..], &words].concat()));
+    let mut skip = words.to_vec();
+    skip.insert(1, 0xbf880001);
+    skip[5] = 0xbf84fffb;
+    assert!(!safe(&skip));
 }

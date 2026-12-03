@@ -1,7 +1,7 @@
 //! Reads across lanes (`emitter/vector_exchange.rs`): each console lane is a
 //! host lane of the same wave, so a scalar read of one lane is a wave read.
 use super::Lowering;
-use crate::rdna2::{Insn, Opnd};
+use crate::rdna2::{Enc, Insn, Opnd};
 use tuxbox_dxil::module::{Attr, BinOp, Instruction, Predicate, Value};
 
 impl Lowering<'_, '_> {
@@ -36,6 +36,30 @@ impl Lowering<'_, '_> {
         let call = self.dx.call(f, 111, &[]);
         self.dx.uses_wave_ops();
         self.body.push(block, call, Some(i32))
+    }
+
+    /// Assign each independent host wave a distinct, consecutive guest wave. Host
+    /// group-thread IDs need not arrive in lane order. All invocations initialize
+    /// the counter atomically before the rendezvous, then only lane zero advances it.
+    pub(super) fn multiwave_thread_index(&mut self, lane: Value) -> Result<Value, String> {
+        if self.em.insns.iter().any(|i| {
+            i.mnemonic == "s_barrier"
+                || (i.enc == Enc::Ds && !matches!(i.mnemonic.as_str(), "ds_bpermute_b32" | "ds_nop"))
+        }) {
+            return Err("direct: multiwave lane numbering needs independent waves".into());
+        }
+        let i32 = self.dx.t.i32;
+        let counter = Value::Global(self.dx.m.global_var("tb_wave_count", i32, 3));
+        let zero = self.dx.i32(0);
+        self.body.push(0, Instruction::AtomicRmw(0, counter, zero), Some(i32));
+        self.barrier(0);
+        let first = self.compare(0, Predicate::Eq, lane, zero);
+        let increment = self.zext(0, first);
+        let old = self.body.push(0, Instruction::AtomicRmw(1, counter, increment), Some(i32));
+        let wave = self.read_lane(0, old, zero);
+        let width = self.dx.i32(32);
+        let base = self.bin(0, BinOp::Mul, wave, width);
+        Ok(self.bin(0, BinOp::Add, base, lane))
     }
 
     /// HLSL `firstbitlow`: the lowest set bit, -1 for 0 (DXIL `FirstbitLo`).
@@ -243,9 +267,8 @@ impl Lowering<'_, '_> {
     pub(super) fn wave_sum_u64(&mut self, ins: &Insn, block: usize) -> Result<usize, String> {
         let s = &ins.src;
         let (lo, hi, saved) = (self.read(block, &s[0])?, self.read(block, &s[1])?, self.read(block, &s[2])?);
-        let (one, zero) = (self.dx.i32(1), self.dx.i32(0));
-        let bit = self.bin(block, BinOp::And, saved, one);
-        let on = self.compare(block, Predicate::Ne, bit, zero);
+        let on = self.has_lane(block, saved);
+        let zero = self.dx.i32(0);
         let a = self.select(block, on, lo, zero);
         let b = self.select(block, on, hi, zero);
         let (mask, sixteen) = (self.dx.i32(0xffff), self.dx.i32(16));

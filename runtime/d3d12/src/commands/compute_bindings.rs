@@ -8,6 +8,12 @@ use windows::Win32::Foundation::E_INVALIDARG;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{IUnknown, Result};
 
+mod console;
+pub(super) use console::{ConsoleBinding, IndexedScenes};
+
+pub(super) type BoundScenes = (Vec<u64>, Option<[u64; 2]>, Option<ConsoleBinding>);
+type SceneArgs<'a> = (&'a SceneRoot, &'a [u64], Option<[u64; 2]>, Option<ConsoleBinding>);
+
 #[derive(Default)]
 pub(super) struct Bindings {
     pub(super) pipeline: Option<Pipeline>,
@@ -512,7 +518,7 @@ impl Bindings {
         fed: &mut Vec<std::ops::Range<usize>>,
         heap_writes: &mut Option<super::heap_writes::HeapWrites>,
         resources: &crate::device::MediaResources,
-        scene: Option<(&SceneRoot, &[u64], Option<[u64; 2]>)>,
+        scene: Option<SceneArgs<'_>>,
         dispatch: impl FnOnce(),
     ) -> Result<()> {
         let layout = if COMPUTE { &self.layout } else { &self.graphics_layout };
@@ -589,19 +595,14 @@ impl Bindings {
                 // Changing root signatures invalidates the native arguments. Replay
                 // constants and descriptors, then substitute each reflected table.
                 self.apply_compute_args(list, bases);
-                if let Some((root, scenes, geometry)) = scene {
+                if let Some((root, scenes, geometry, console)) = scene {
                     for (slot, &va) in (root.appended..).zip(scenes.iter().chain(geometry.iter().flatten())) {
                         list.SetComputeRootShaderResourceView(slot, va);
                     }
                     if let Some(bvh) = &root.bvh {
-                        match self.console_scenes(guest, root, arena, resources) {
-                            Some((nodes, offsets)) => {
-                                list.SetComputeRootShaderResourceView(root.bvh_slot(), nodes);
-                                if let Some(offsets) = offsets {
-                                    list.SetComputeRootConstantBufferView(root.bvh_slot() + 1, offsets);
-                                }
-                            }
-                            None => bvh.bind(list, root.bvh_slot()),
+                        bvh.bind(list, root.bvh_slot());
+                        if let Some(binding) = console {
+                            binding.bind(list, root);
                         }
                     }
                 }
@@ -1065,7 +1066,7 @@ impl Bindings {
         root: &SceneRoot,
         scenes: &[u64],
         geometry: Option<[u64; 2]>,
-        console: Option<(u64, Option<u64>)>,
+        console: Option<ConsoleBinding>,
         dispatch: impl FnOnce(),
     ) {
         // SAFETY: `host` is open (`# Safety`) and the root signature live; the other calls take values only.
@@ -1080,11 +1081,8 @@ impl Bindings {
             if let Some(bvh) = &root.bvh {
                 bvh.bind(host, root.bvh_slot());
             }
-            if let Some((nodes, offsets)) = console {
-                host.SetComputeRootShaderResourceView(root.bvh_slot(), nodes);
-                if let Some(offsets) = offsets {
-                    host.SetComputeRootConstantBufferView(root.bvh_slot() + 1, offsets);
-                }
+            if let Some(binding) = console {
+                binding.bind(host, root);
             }
             dispatch();
             host.SetComputeRootSignature(self.compute.as_ref());

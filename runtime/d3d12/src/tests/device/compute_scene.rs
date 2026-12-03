@@ -78,7 +78,11 @@ fn console_walks_bind_their_nodes_and_scene_offsets_in_their_own_space() {
     // Anything else in that space, including offsets without the nodes, or a
     // title using it, is not this ABI.
     assert_eq!(bvh_bindings(&guest, &[cbuffer(BVH_SPACE, 0)]), None);
-    assert_eq!(bvh_bindings(&guest, &[raw(BVH_SPACE, 0), cbuffer(BVH_SPACE, 0), raw(BVH_SPACE, 1)]), None);
+    let indexed = [raw(BVH_SPACE, 0), raw(BVH_SPACE, 1)];
+    assert!(bvh_bindings(&guest, &indexed).is_some());
+    assert!(bvh_bindings(&guest, &[indexed[0], cbuffer(BVH_SPACE, 0), indexed[1]]).is_some());
+    assert_eq!(bvh_bindings(&guest, &[indexed[1]]), None);
+    assert_eq!(bvh_bindings(&guest, &[indexed[0], scene(BVH_SPACE, 1)]), None);
     assert_eq!(bvh_bindings(&guest, &[scene(BVH_SPACE, 0), cbuffer(BVH_SPACE, 0)]), None);
     assert_eq!(bvh_bindings(&[texture(BVH_SPACE, 0)], &walk), None);
 }

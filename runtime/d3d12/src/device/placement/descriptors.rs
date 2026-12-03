@@ -264,6 +264,10 @@ impl<V: Clone> DescriptorMap<V> {
         }
     }
 
+    pub(in crate::device) fn entries(&self, range: Range<usize>) -> Vec<(usize, V)> {
+        lock(&self.0).range(range).map(|(&handle, value)| (handle, value.clone())).collect()
+    }
+
     pub(crate) fn lookup(&self, handle: usize) -> Option<V> {
         lock(&self.0).get(&handle).cloned()
     }

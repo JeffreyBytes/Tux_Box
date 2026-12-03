@@ -38,6 +38,18 @@ use super::*;
 /// same console-format buffer, so an address from any of them reads it.
 pub(super) const ANY: u32 = u32::MAX;
 
+/// Static descriptor IDs use an SGPR number below 128 in their top byte.
+const HEAP_TAG: u32 = 0x8000_0000;
+
+/// Keep each dynamic fetch distinct until a node test proves its scene use.
+pub(super) fn heap_origin(idx: usize) -> Option<u32> {
+    u32::try_from(idx).ok().filter(|&i| i < HEAP_TAG - 1).map(|i| HEAP_TAG | i)
+}
+
+pub(super) fn shared_scene(desc: u32) -> bool {
+    desc & HEAP_TAG != 0
+}
+
 /// The descriptor (`table << 24 | offset`) and which half of an address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Part {
@@ -227,7 +239,7 @@ fn destinations(ins: &Insn) -> Vec<u16> {
     let m = ins.mnemonic.as_str();
     let width = if m.contains("bvh") {
         4
-    } else if let Some(n) = m.split("_dwordx").nth(1).and_then(|n| n.get(..1)).and_then(|n| n.parse::<u16>().ok()) {
+    } else if let Some(n) = m.split_once("_dwordx").and_then(|(_, tail)| tail.split('_').next()?.parse::<u16>().ok()) {
         n
     } else if ins.enc == Enc::Mimg {
         u16::try_from(ins.aux.mask.count_ones().max(1)).expect("an 8-bit mask")
@@ -240,6 +252,31 @@ fn destinations(ins: &Insn) -> Vec<u16> {
     // A carry or compare result written beside the main one.
     out.extend(ins.dst.iter().skip(1).filter_map(key));
     out
+}
+
+/// A node walk extracts the page from a buffer V# by masking its high
+/// address bits and shifting the pair by eight. Both halves must still be
+/// from the fetch in this block. A separate mask may also extract a byte
+/// address for loads through the same descriptor.
+pub(super) fn heap_page(following: &[Insn], low: u16) -> bool {
+    let high = low + 1;
+    for (i, ins) in following.iter().enumerate() {
+        if ins.mnemonic == "s_and_b32"
+            && ins.dst.first().and_then(key) == Some(high)
+            && ins.src.first().and_then(key) == Some(high)
+            && constant(ins.src.get(1)) == Some(0xffff)
+        {
+            return following.get(i + 1).is_some_and(|shift| {
+                shift.mnemonic == "s_lshr_b64"
+                    && shift.src.first().and_then(key) == Some(low)
+                    && constant(shift.src.get(1)) == Some(8)
+            });
+        }
+        if destinations(ins).iter().any(|r| *r == low || *r == high) {
+            return false;
+        }
+    }
+    false
 }
 
 /// Whether `high` holds the high half of the address whose page is `desc`'s.

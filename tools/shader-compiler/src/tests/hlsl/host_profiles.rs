@@ -148,6 +148,19 @@ fn a_group_of_32_threads_runs_as_the_lower_half_of_a_console_wave() {
     assert!(whole.contains("[numthreads(32, 1, 1)]") && whole.contains("exec_hi = 0xffffffffu,"), "{whole}");
 }
 
+#[test]
+fn direct_wave64_reduction_pads_a_single_partial_group() {
+    let &(_, _, words) = programs::PROGRAMS.iter().find(|program| program.0 == "lane-sum-half-wave").unwrap();
+    for group in [[1, 1, 1], [4, 4, 1], [31, 1, 1], [32, 1, 1], [6, 6, 1], [63, 1, 1]] {
+        let mut shader = program(group.iter().product(), words);
+        shader.psv_threads = Some(group);
+        for wave32 in [false, true] {
+            translate_compute_dxil(&shader, wave32).unwrap_or_else(|reason| panic!("{group:?}: {reason}"));
+        }
+    }
+    assert!(translate_compute_dxil(&program(96, words), false).is_err());
+}
+
 /// `v_permlanex16_b32 v4, v3, -1, -1` with rows 1 and 3 active, as a prefix sum
 /// over a wave hands each row's total to the next:
 /// s_or_saveexec_b64 s[10:11], -1; s_mov_b32 exec_lo, 0xffff0000; s_mov_b32 exec_hi, 0xffff0000;

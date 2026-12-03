@@ -488,9 +488,8 @@ struct Emitter<'a> {
     is_cs: bool,
     /// Nesting depth of emitted HLSL loops at the current instruction.
     loop_depth: u32,
-    /// The descriptor words each descriptor load writes, as the HLSL fills
-    /// them (`emit_texture_size`, `emit_buffer_count`, a pointer's base).
-    field_reads: BTreeMap<usize, Vec<FieldRead>>,
+    /// Resolved size or count query, or the binding refusal at this load.
+    field_reads: BTreeMap<usize, Result<FieldReads, String>>,
     is_gs: bool,
     /// Compute shader uses LDS (groupshared memory).
     uses_lds: bool,
@@ -594,6 +593,8 @@ struct Emitter<'a> {
     pointer_views: BTreeMap<u32, Res>,
     /// The program reads the console-format buffer (`bvh_node::HEAP`).
     bvh_heap: bool,
+    has_bvh_test: bool,
+    heap_scene_loads: BTreeSet<usize>,
     /// Lane-private group-memory slots, computed when first asked (`lane_slots`).
     lane_slot_facts: std::cell::OnceCell<Vec<Option<std::collections::HashMap<u8, lane_slots::Lane>>>>,
     /// First-lane reads whose result indexes a descriptor heap. With no active lane
@@ -660,16 +661,12 @@ struct Emitter<'a> {
     heap_bound: BTreeSet<(HeapView, u16)>,
 }
 
-/// HLSL resource view of one `ResourceDescriptorHeap` index.
-///
-/// The index at every current heap subscript is an SGPR (a scalar shift, or
-/// `v_readfirstlane` into an SGPR). That value is uniform for the lanes that
-/// execute the assignment, so the subscript is `ResourceDescriptorHeap[sN]`.
+/// The image-size and buffer-count queries inferred for a descriptor load.
+type FieldReads = [Option<FieldRead>; 2];
+
 /// A descriptor word a load writes from the bound resource (`Emitter::field_reads`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FieldRead {
-    /// Words 0 and 1 from `first`: a buffer read through its own address starts at 0.
-    ZeroBase { first: u8 },
     /// Words 1 to 3 from `first`: a texture's width and height (`dim` as the
     /// image instructions record it), of `tex<slot>` or `uav<slot>`.
     TextureSize { first: u8, uav: bool, slot: u32, dim: u32 },
@@ -677,6 +674,11 @@ enum FieldRead {
     BufferCount { first: u8, uav: bool, slot: u32, kind: u32 },
 }
 
+/// HLSL resource view of one `ResourceDescriptorHeap` index.
+///
+/// The index at every current heap subscript is an SGPR (a scalar shift, or
+/// `v_readfirstlane` into an SGPR). That value is uniform for the lanes that
+/// execute the assignment, so the subscript is `ResourceDescriptorHeap[sN]`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
 enum HeapView {

@@ -192,15 +192,23 @@ impl Dx {
         self.features |= 0x800;
     }
 
-    /// The program takes resources (shader flag bit 30, SFI0 bit 25) or
-    /// samplers (bit 31, SFI0 bit 26) from the descriptor heap.
-    pub(super) fn uses_heap(&mut self, sampler: bool) {
-        if sampler {
-            self.flags |= 0x8000_0000;
-            self.features |= 0x400_0000;
-        } else {
-            self.flags |= 0x4000_0000;
-            self.features |= 0x200_0000;
+    /// Heap flags describe the calls left after dead instructions are removed.
+    /// A masked store can leave only its bitmap updates, which use a bound UAV.
+    pub(super) fn record_heap_use<'a>(&mut self, instructions: impl Iterator<Item = &'a Instruction>) {
+        let Some(&create) = self.ops.get("dx.op.createHandleFromHeap") else { return };
+        for ins in instructions {
+            if let Instruction::Call(f, args) = ins
+                && *f == create
+                && let Value::Constant(sampler) = args[2]
+            {
+                if matches!(self.m.constant_of(sampler), Constant::Int(_, 1)) {
+                    self.flags |= 0x8000_0000;
+                    self.features |= 0x400_0000;
+                } else {
+                    self.flags |= 0x4000_0000;
+                    self.features |= 0x200_0000;
+                }
+            }
         }
     }
 

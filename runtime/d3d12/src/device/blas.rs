@@ -22,7 +22,7 @@ mod native_normals;
 mod scene_view;
 pub(crate) use inline_geometry::{NativeBuild, copy_geometry, inline_geometry, set_inline_instances};
 pub(crate) use scene_view::SceneView;
-pub(crate) use scene_view::{inline_scene, inline_scene_address, scene_view_address};
+pub(crate) use scene_view::{indexed_scene_views, inline_scene, inline_scene_address, scene_view_address};
 mod rebuild;
 pub(super) use rebuild::upload_buffer;
 

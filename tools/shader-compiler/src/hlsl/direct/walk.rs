@@ -331,7 +331,7 @@ impl Lowering<'_, '_> {
             let next = self.bin(cur, BinOp::Add, count, one);
             let counted = self.select(cur, again, next, count);
             self.body.write(reg, cur, counted);
-            let cap = self.dx.i32(crate::loop_guard::cap(crate::Stage::Compute));
+            let cap = self.dx.i32(super::flow::iteration_limit(em));
             let within = self.compare(cur, Predicate::Ult, next, cap);
             again = self.both(cur, again, within);
         }

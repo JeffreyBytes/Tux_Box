@@ -24,6 +24,15 @@ impl<'a> Emitter<'a> {
                 } else {
                     format!("({value} + {:#x}u)", crate::rdna2::low_word(ins.aux.imm))
                 };
+                if let Opnd::Sgpr(base) = dst
+                    && self.heap_scene_loads.contains(&idx)
+                {
+                    self.ws(&dst, &format!("tb_heap_scene({byte_offset} >> 5)"))?;
+                    let high = sreg_opnd(base + 1);
+                    self.touch(&high);
+                    self.ws(&high, "0u")?;
+                    return Ok(());
+                }
                 // An image descriptor's guest slot, kept beside the host index the
                 // map gives it, for the heap write bitmap. Read before the
                 // destination, which may be the offset register.
@@ -127,33 +136,21 @@ impl<'a> Emitter<'a> {
             self.line("// (descriptor fetch from root table — resolved statically)");
             // A descriptor whose buffer is read through its own address gives that
             // address a zero base (`descriptor_address`).
-            if let Some(&(dst, id)) = self.dsel_loads.get(&idx)
-                && self.pointer_loads.values().any(|desc| *desc == id)
-            {
-                // A title scene's view holds the scene's offset in the
-                // console-format buffer (`bvh_node`); any other buffer starts
-                // at the view.
-                let base = match self.pointer_views.get(&id) {
-                    Some(Res::Raw(slot, false)) if slot & super::super::bvh_node::SCENE != 0 => {
-                        self.bvh_heap = true;
-                        [super::super::bvh_node::scene_base(*slot), "0u".to_string()]
-                    }
-                    _ => {
-                        if let Ok(first) = u8::try_from(dst) {
-                            self.field_reads.entry(idx).or_default().push(FieldRead::ZeroBase { first });
-                        }
-                        ["0u".to_string(), "0u".to_string()]
-                    }
+            if let Some((dst, scene)) = self.pointer_base(idx) {
+                let low = if let Some(slot) = scene {
+                    self.bvh_heap = true;
+                    bvh_node::scene_base(slot)
+                } else {
+                    "0u".into()
                 };
+                let base = [low.as_str(), "0u"];
                 for (k, value) in base.iter().enumerate() {
                     let word = sreg_opnd(u8::try_from(usize::from(dst) + k).expect("a scalar register"));
                     self.touch(&word);
                     self.ws(&word, value)?;
                 }
             }
-            self.emit_texture_size(idx)?;
-            self.emit_buffer_count(idx)?;
-            return Ok(());
+            return self.emit_field_read(idx);
         }
         if matches!(ins.mnemonic.as_str(), "s_gl1_inv" | "s_dcache_inv") {
             if self.is_cs {

@@ -556,6 +556,33 @@ fn a_permute_behind_a_branch_keeps_the_wave_together() {
 }
 
 #[test]
+fn standalone_backward_permute_keeps_wave32_branches_and_rejects_scatter() {
+    let direct = |words: &[u32], dims: [u32; 3], wave32_host| {
+        let (mut shader, _, _) = fixture::shader(32);
+        shader.psv_threads = Some(dims);
+        shader.isa = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        shader.isa_data = shader.isa.clone();
+        crate::hlsl::translate_compute_dxil(&shader, wave32_host)
+    };
+    for dims in [[4, 8, 1], [160, 1, 1]] {
+        let bytes = direct(&PERMUTE, dims, false).expect("convergent wave32 gather").bytes;
+        assert_eq!(bytes, direct(&PERMUTE, dims, true).unwrap().bytes);
+    }
+    let mut scatter = PERMUTE;
+    scatter[10] = 0xdac80000;
+    assert_eq!(direct(&scatter, [32, 1, 1], false).err().as_deref(), Some(PERMUTE_BEHIND_BRANCH));
+    let mut wide = PERMUTE;
+    wide[3] = 0xbe8a246a;
+    assert!(direct(&wide, [64, 1, 1], false).is_err());
+    assert!(direct(&PERMUTE, [48, 1, 1], false).is_err());
+    let barrier = [&[0xbf8a0000], PERMUTE.as_slice()].concat();
+    assert_eq!(
+        direct(&barrier, [160, 1, 1], false).err().as_deref(),
+        Some("direct: multiwave lane numbering needs independent waves")
+    );
+}
+
+#[test]
 fn a_permute_behind_interleaved_loops_is_structured_and_reads_its_lane_from_the_wave() {
     // Two loops that share their bodies (see above), a lane read by number, and the permute.
     let loops = [
@@ -656,7 +683,12 @@ fn a_group_with_rows_numbers_its_threads_x_first_from_the_lane() {
 #[test]
 fn a_walk_in_a_group_of_32_with_rows_is_numbered_by_the_lane() {
     for group in [[8, 4, 1], [4, 8, 1]] {
-        let translated = crate::hlsl::translate(&sweep_program(group)).expect("the walk translates");
+        let shader = sweep_program(group);
+        let translated = crate::hlsl::translate(&shader).expect("the walk translates");
+        assert_eq!(
+            crate::hlsl::translate_compute_dxil(&shader, false).unwrap().bytes,
+            *translated.direct.as_ref().unwrap()
+        );
         let hlsl = &translated.hlsl;
         assert!(hlsl.contains(&format!("    {}\n", host_lane_number(group))), "{hlsl}");
         assert!(!hlsl.contains("gtid."), "{hlsl}");

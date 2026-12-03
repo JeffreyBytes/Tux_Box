@@ -41,6 +41,7 @@ pub(super) enum SceneCommand {
         capacity: Option<u64>,
     },
     Check(super::compute_bindings::SceneCheck),
+    Indexed(super::compute_bindings::IndexedScenes),
     /// A structure in title memory that a build or copy in this list writes
     /// over, withdrawn when the list is submitted.
     Release {
@@ -95,6 +96,7 @@ impl SceneCommand {
                     blas::publish_destination(owner, *guest, *native, storage.as_ref(), bytes);
                 }
                 Self::Release { guest, native } => blas::publish_release(owner, *guest, *native),
+                Self::Indexed(table) => table.prepare(owner)?,
                 Self::Check(check) => check.validate(list).inspect_err(|_| {
                     static FIRST: std::sync::Once = std::sync::Once::new();
                     crate::diagnostics::log_once(&FIRST, || {

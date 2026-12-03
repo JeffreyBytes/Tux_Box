@@ -530,7 +530,9 @@ pub(super) fn prepare_stage<'a>(
             if ex.stage == Stage::Pixel {
                 lower_first_lane_reads(&mut insns);
             }
-            if !mixed_lane_wave32 {
+            if mixed_lane_wave32 {
+                mixed_lane::lower_remaining_reads(&mut insns);
+            } else {
                 lower_lane_spills(&mut insns, resolve_wave32, has_group_read_fallback)?;
             }
             if let Some(width) = read_plan.group_read_width {
@@ -1030,6 +1032,7 @@ pub(super) fn prepare_stage<'a>(
         micropoly::prepare(&mut em)?;
     }
     em.resolve_structured_strides();
+    em.prepare_field_reads();
     em.live = em.live_in();
     em.view_cull = view_cull;
     em.light_grid = light_grid;

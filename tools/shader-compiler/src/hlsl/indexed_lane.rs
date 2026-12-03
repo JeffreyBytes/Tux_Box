@@ -15,6 +15,13 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 /// Synthetic opcode/mnemonic for native Wave32 `WaveReadLaneAt` lowering.
 pub(super) const WAVE32_READ_LANE: &str = "tb_wave32_readlane";
 
+/// Whether the shared read was refused because its enclosing loop can diverge.
+pub(super) fn read_in_nonuniform_loop(reason: &str) -> bool {
+    reason.starts_with("v_readlane_b32 at ")
+        && reason.contains(": inside non-uniform loop (")
+        && reason.ends_with("; barrier/wave read cannot be proven convergent")
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct ConstantReadPlan {
     /// At least one `v_readlane_b32` was lowered to groupshared `tb_indexed_readlane`.

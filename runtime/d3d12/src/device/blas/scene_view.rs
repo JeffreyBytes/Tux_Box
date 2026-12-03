@@ -120,6 +120,46 @@ pub(crate) unsafe fn scene_view_address(owner: &IUnknown, cpu: D3D12_CPU_DESCRIP
     unsafe { guest(owner) }.state.blas.views.lookup(cpu.ptr).map(|view| view.address)
 }
 
+/// Scene addresses by logical index in the bound resource heap.
+///
+/// # Safety
+/// `owner` controls the heap and its descriptors.
+pub(crate) unsafe fn indexed_scene_views(
+    owner: &IUnknown,
+    heap: &ID3D12DescriptorHeap,
+    arena: Option<&crate::device::descriptor_paging::Arena>,
+) -> Result<Vec<(u32, u64)>> {
+    // SAFETY: the caller supplies the guest device controlling the live heap.
+    let device = unsafe { guest(owner) };
+    let registry = &device.state.blas;
+    let mut slots = Vec::new();
+    if let Some(arena) = arena {
+        arena.visit_published(|slot, handle| {
+            if let Some(view) = registry.views.lookup(handle.ptr)
+                && view.pool(registry).is_ok()
+            {
+                slots.push((slot, view.address));
+            }
+        });
+    } else {
+        // SAFETY: these calls read the configuration of the live heap and device.
+        let (start, count, stride) = unsafe {
+            (
+                heap.GetCPUDescriptorHandleForHeapStart().ptr,
+                heap.GetDesc().NumDescriptors as usize,
+                device.native.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize,
+            )
+        };
+        let end = count.checked_mul(stride).and_then(|n| start.checked_add(n)).ok_or(E_INVALIDARG)?;
+        for (handle, view) in registry.views.entries(start..end) {
+            if view.pool(registry).is_ok() && (handle - start).is_multiple_of(stride) {
+                slots.push((u32::try_from((handle - start) / stride).map_err(|_| E_INVALIDARG)?, view.address));
+            }
+        }
+    }
+    Ok(slots)
+}
+
 /// Resolve a guest root SRV whose value is the scene address itself.
 ///
 /// # Safety

@@ -30,13 +30,18 @@ WORDS = 384
 FIRST_WORD = 96  # the output view starts 384 bytes into the buffer
 
 parser = argparse.ArgumentParser(description=__doc__)
-for name in ("hlsl", "provider", "proton", "prefix", "compiler-dir", "work", "output"):
+inputs = parser.add_mutually_exclusive_group(required=True)
+inputs.add_argument("--hlsl", type=Path)
+inputs.add_argument("--direct", type=Path, help="Standalone DXIL in hex from the direct GPU fixture")
+parser.add_argument("--dxv", type=Path)
+for name in ("provider", "proton", "prefix", "compiler-dir", "work", "output"):
     parser.add_argument("--" + name, type=Path, required=True)
 parser.add_argument("--adapter", required=True)
 args = parser.parse_args()
 w = args.work.resolve()
 w.mkdir(parents=True, exist_ok=True)
-dxc = Path(find_dxc(None)).resolve()
+dxc = Path(find_dxc(None)).resolve() if args.hlsl else None
+dxv = args.dxv or (dxc.with_name("dxv") if dxc else "dxv")
 
 
 def replace(text, old, new):
@@ -44,13 +49,14 @@ def replace(text, old, new):
     return text.replace(old, new)
 
 
-src = args.hlsl.read_text()
-assert "tex1.GetDimensions(0u, " in src, "the translation does not fill the size fields"
-src = replace(src, "Texture2D<float4> tex1 : register(t1);",
-              "Texture2D<float4> tex1 : register(t1);\nRWByteAddressBuffer output : register(u0);")
-# s3 and s6 hold the width and the height once both shifts have run.
-src = replace(src, "    // 0x003c v_mov_b32",
-              "    output.Store(0u, s3);\n    output.Store(4u, s6);\n    // 0x003c v_mov_b32")
+if args.hlsl:
+    src = args.hlsl.read_text()
+    assert "tex1.GetDimensions(0u, " in src, "the translation does not fill the size fields"
+    src = replace(src, "Texture2D<float4> tex1 : register(t1);",
+                  "Texture2D<float4> tex1 : register(t1);\nRWByteAddressBuffer output : register(u0);")
+    # s3 and s6 hold the width and the height once both shifts have run.
+    src = replace(src, "    // 0x003c v_mov_b32",
+                  "    output.Store(0u, s3);\n    output.Store(4u, s6);\n    // 0x003c v_mov_b32")
 guest = (p / "tools/reference/independent-shaders/compute.cpp").read_text()
 guest = replace(guest, "D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 0};",
                 "D3D12_DESCRIPTOR_RANGE range[]{{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 0}, "
@@ -95,13 +101,18 @@ def digest(data):
 proton = args.proton.resolve()
 with TemporaryDirectory(dir=w) as td:
     trial = Path(td)
-    (trial / "control.hlsl").write_text(src)
     (trial / "guest.cpp").write_text(guest)
     (trial / "context.h").write_text((p / "tools/reference/independent-shaders/context.h").read_text()
                                      .replace('"../compute_buffers.h"', '"' + str(p / "tools/reference/compute_buffers.h") + '"'))
     blob = trial / "control.cso"
-    subprocess.run([str(dxc), "-T", "cs_6_0", "-E", "main", "-Fo", str(blob), str(trial / "control.hlsl")], check=True, timeout=30)
-    subprocess.run([str(dxc.with_name("dxv")), str(blob)], check=True, timeout=30)
+    if args.direct:
+        unsigned = trial / "control.dxil"
+        unsigned.write_bytes(bytes.fromhex(args.direct.read_text()))
+        subprocess.run([str(dxv), str(unsigned), "-o", str(blob)], check=True, timeout=30)
+    else:
+        (trial / "control.hlsl").write_text(src)
+        subprocess.run([str(dxc), "-T", "cs_6_0", "-E", "main", "-Fo", str(blob), str(trial / "control.hlsl")], check=True, timeout=30)
+        subprocess.run([str(dxv), str(blob)], check=True, timeout=30)
     expected = {}
     for case, (width, height, mips, first) in enumerate(CASES):
         name = f"case{case:02}"

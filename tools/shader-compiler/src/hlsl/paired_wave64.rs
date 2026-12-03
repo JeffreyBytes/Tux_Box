@@ -7,16 +7,18 @@
 //! with that lane's registers and mask bits, and a mask it produces is rebuilt from
 //! all 64 results. No part of this needs a barrier.
 //!
-//! A group of 32 to 63 threads is part of one console wave: lanes 0..32 run the first
-//! threads, the upper lanes run the rest and the lanes past the group never start. Each
-//! host thread still holds two lanes. An upper lane past the group begins outside EXEC,
-//! so it takes part only where the program widens EXEC itself, as a reduction over all
-//! 64 lanes does. Its thread ID, which the console leaves unspecified, continues the
-//! group's numbering.
+//! A partial group occupies the first lanes of one console wave. Each host thread
+//! still holds two lanes. Lanes past the group begin outside EXEC and participate
+//! when the program widens EXEC, as a reduction over all 64 lanes does. Their
+//! thread IDs, which the console leaves unspecified, continue the group's numbering.
+//! Standalone DXIL can pad even a one-thread group to a complete host wave.
 
 use std::collections::BTreeSet;
 
 use super::*;
+
+/// Runaway watchdog shared by paired HLSL and direct DXIL loops.
+pub(super) const PAIRED_ITERATION_LIMIT: u32 = 1 << 24;
 
 #[cfg(test)]
 #[path = "../tests/hlsl/paired_readlane_loop.rs"]
@@ -51,11 +53,29 @@ pub fn translate_paired_wave64(ex: &ShaderExtract) -> Result<Translated, String>
 /// The translation [`takes_over`] chose for `reason`. Programs whose lane accesses
 /// `whole_wave_safe` proved also keep their spilled scalars in scalars.
 pub(super) fn translate_taken_over(ex: &ShaderExtract, reason: &str) -> Result<Translated, String> {
-    translate_paired(ex, reason.starts_with("v_readlane_b32 at ") || reason.starts_with("wave reduction at "))
+    translate_paired(ex, lower_spills_for(reason))
 }
 
 fn translate_paired(ex: &ShaderExtract, spills: bool) -> Result<Translated, String> {
-    let first = paired_once(ex, spills);
+    let threads = compute_group(ex).into_iter().try_fold(1u32, u32::checked_mul).unwrap_or(0);
+    if threads == 0 || !(threads % 64 == 0 || part_wave(threads)) || threads > 2048 {
+        return Err("paired wave64 needs whole console waves, or at least half of one, and at most 2048 threads".into());
+    }
+    with_paired_retries(ex, || emit_paired(prepare_paired(ex, spills)?))
+}
+
+fn lower_spills_for(reason: &str) -> bool {
+    reason.starts_with("v_readlane_b32 at ") || reason.starts_with("wave reduction at ")
+}
+
+/// Lower a checked compute group as pairs. A single partial wave can pad the
+/// host launch to 32 invocations and start missing guest lanes outside EXEC.
+pub(super) fn lower_taken_over(ex: &ShaderExtract, reason: &str) -> Result<Vec<u8>, String> {
+    with_paired_retries(ex, || super::direct::lower(&prepare_paired(ex, lower_spills_for(reason))?))
+}
+
+fn with_paired_retries<T>(ex: &ShaderExtract, run: impl Fn() -> Result<T, String>) -> Result<T, String> {
+    let first = run();
     if first.is_ok() {
         return first;
     }
@@ -64,17 +84,13 @@ fn translate_paired(ex: &ShaderExtract, spills: bool) -> Result<Translated, Stri
     if lower_local_pc_transfers(&mut insns).is_err() {
         return first;
     }
-    match with_key_counts(&insns, || paired_once(ex, spills)) {
+    match with_key_counts(&insns, run) {
         Some(Ok(retried)) => Ok(retried),
         _ => first,
     }
 }
 
-fn paired_once(ex: &ShaderExtract, spills: bool) -> Result<Translated, String> {
-    let threads = compute_group(ex).into_iter().try_fold(1u32, u32::checked_mul).unwrap_or(0);
-    if threads == 0 || !(threads % 64 == 0 || part_wave(threads)) || threads > 2048 {
-        return Err("paired wave64 needs whole console waves, or at least half of one, and at most 2048 threads".into());
-    }
+fn prepare_paired(ex: &ShaderExtract, spills: bool) -> Result<Emitter<'_>, String> {
     let mut insns = disassemble(&ex.isa);
     lower_local_pc_transfers(&mut insns)?;
     let key_counts = if rewriting() { lower_key_counts(&mut insns) } else { Vec::new() };
@@ -102,20 +118,23 @@ fn paired_once(ex: &ShaderExtract, spills: bool) -> Result<Translated, String> {
         em.resolve_wide_image_atomics()?;
     }
     em.resolve_structured_strides();
-    let live_in = em.live_in();
-    em.live = live_in.clone();
+    em.prepare_field_reads();
+    em.live = em.live_in();
+    Ok(em)
+}
+
+fn emit_paired(mut em: Emitter<'_>) -> Result<Translated, String> {
+    let ex = em.ex;
     // The same prepared program, lowered straight to DXIL where that is ported.
-    let mut direct = super::direct::lower(&em);
+    let direct = super::direct::lower(&em);
     em.emit_body(false)?;
-    super::direct::after_emission(&em, &mut direct);
     em.body = super::paired_runs::merge(&em.body);
     // The console differences the four lanes of a quad. In a group that is one row those
     // are four threads in a row, and the host's quads of a one-row group are the same four
     // lanes. In a group with rows the console numbers a derivative-taking program's threads
     // two by two (measured on RDNA2), which `prologue` follows for even widths and heights.
-    let [x, y, z] = compute_group(ex);
-    if em.compute_derivatives && !(z == 1 && (y == 1 || (x % 2 == 0 && y % 2 == 0))) {
-        return Err("paired wave64: implicit derivatives".into());
+    if em.compute_derivatives {
+        check_derivative_group(compute_group(ex))?;
     }
     let mut hlsl = em.finish(false, &[], None)?;
     {
@@ -123,8 +142,8 @@ fn paired_once(ex: &ShaderExtract, spills: bool) -> Result<Translated, String> {
         hlsl.insert_str(0, &d);
     }
     hlsl.insert_str(0, &em.unsupplied_line());
-    hlsl.insert_str(0, &super::sampler_heap::unresolved_inputs(ex, em.packed.is_some(), &live_in));
-    hlsl.insert_str(0, &format!("// entry-live registers (read before written): {}\n", live_in.join(" ")));
+    hlsl.insert_str(0, &super::sampler_heap::unresolved_inputs(ex, em.packed.is_some(), &em.live));
+    hlsl.insert_str(0, &format!("// entry-live registers (read before written): {}\n", em.live.join(" ")));
     Ok(Translated {
         hlsl,
         entry: "main",
@@ -140,12 +159,21 @@ fn paired_once(ex: &ShaderExtract, spills: bool) -> Result<Translated, String> {
     })
 }
 
+pub(super) fn check_derivative_group([x, y, z]: [u32; 3]) -> Result<(), String> {
+    if z == 1 && (y == 1 || (x % 2 == 0 && y % 2 == 0)) {
+        Ok(())
+    } else {
+        Err("paired wave64: implicit derivatives".into())
+    }
+}
+
 /// The group size that fills the lower half of one console wave and one host wave.
 pub(super) const HALF_WAVE: u32 = 32;
 
-/// Whether a group is one console wave that fills at least its lower half but not the
-/// whole wave. One host wave then holds every lane, those that start and those that
-/// never do. A smaller group would leave lanes of the lower half with no host thread.
+pub(super) const INCOMPLETE_WAVE64: &str = "wave operation requires complete 64-lane compute waves";
+
+/// Partial group sizes supported by the paired source emitter. Its lower
+/// 32 guest lanes all start active.
 pub(super) fn part_wave(threads: u32) -> bool {
     (HALF_WAVE..64).contains(&threads)
 }
@@ -184,17 +212,11 @@ pub(super) fn takes_over(ex: &ShaderExtract, reason: &str) -> bool {
     }
     let threads = compute_group(ex).into_iter().try_fold(1u32, u32::checked_mul).unwrap_or(0);
     match reason {
-        "wave operation requires complete 64-lane compute waves" => part_wave(threads),
+        INCOMPLETE_WAVE64 => part_wave(threads),
         "compute swizzle inside a loop" => threads != 0 && threads % 64 == 0 && console_wave64(&disassemble(&ex.isa)),
-        _ if reason.starts_with("v_readlane_b32 at ")
-            && reason.contains(": inside non-uniform loop (")
-            && reason.ends_with("; barrier/wave read cannot be proven convergent") =>
-        {
-            whole_wave_safe(ex, threads, false)
-        }
-        _ if reason.starts_with("wave reduction at ") && reason.ends_with(": unrecognized DPP reduction shuffle") => {
-            row_scan_safe(ex, threads) || half_reduction_safe(ex, threads, reason)
-        }
+        _ if indexed_lane::read_in_nonuniform_loop(reason) => whole_wave_safe(ex, threads, false),
+        _ if takes_over_row_scan(ex, threads, reason) => true,
+        _ if unrecognized_shuffle(reason) => half_reduction_safe(ex, threads, reason),
         // A binary16 add rounds after each tree level. A float32 wave sum is
         // not equivalent; preserve the original adds and lane exchanges.
         _ if reason.starts_with("wave reduction at ") && reason.ends_with(": unsupported reduction op v_add_f16") => {
@@ -202,6 +224,15 @@ pub(super) fn takes_over(ex: &ShaderExtract, reason: &str) -> bool {
         }
         _ => false,
     }
+}
+
+/// The per-thread shortcut could not prove the election or reduction. A paired
+/// wave runs the original instructions with a single scalar PC and both EXEC words.
+pub(super) fn takes_over_wave_control(ex: &ShaderExtract, threads: u32, reason: &str) -> bool {
+    let election = reason.starts_with("unverified EXEC election at ");
+    let reduction =
+        reason.starts_with("wave reduction at ") && reason.ends_with(" may execute in divergent control flow");
+    (election || reduction) && checked_wave64(ex, threads, false, election)
 }
 
 /// A half-add tree may reach a shuffle refusal rather than an unsupported-op
@@ -229,6 +260,10 @@ fn half_reduction_safe(ex: &ShaderExtract, threads: u32, reason: &str) -> bool {
 /// no back edge enclosing it. Keep partial waves, mixed widths, indirect PC
 /// transfers and unproved read encodings on their existing refusal paths.
 fn whole_wave_safe(ex: &ShaderExtract, threads: u32, split_exec: bool) -> bool {
+    checked_wave64(ex, threads, split_exec, false)
+}
+
+fn checked_wave64(ex: &ShaderExtract, threads: u32, split_exec: bool, election: bool) -> bool {
     if threads == 0
         || threads > 1024
         || !threads.is_multiple_of(64)
@@ -243,9 +278,8 @@ fn whole_wave_safe(ex: &ShaderExtract, threads: u32, split_exec: bool) -> bool {
     {
         return false;
     }
-    let last_barrier = insns.iter().rposition(|i| i.mnemonic == "s_barrier");
     let mut reads = 0;
-    for (index, ins) in insns.iter().enumerate() {
+    for ins in &insns {
         if matches!(
             ins.mnemonic.as_str(),
             "s_setpc_b64"
@@ -255,8 +289,7 @@ fn whole_wave_safe(ex: &ShaderExtract, threads: u32, split_exec: bool) -> bool {
                 | "s_cbranch_i_fork"
                 | "s_cbranch_g_fork"
                 | "s_join_b64"
-        ) || (ins.mnemonic == "s_endpgm" && last_barrier.is_some_and(|barrier| index < barrier))
-        {
+        ) {
             return false;
         }
         if !matches!(ins.mnemonic.as_str(), "v_readlane_b32" | "v_writelane_b32") {
@@ -268,14 +301,57 @@ fn whole_wave_safe(ex: &ShaderExtract, threads: u32, split_exec: bool) -> bool {
         }
         reads += usize::from(ins.mnemonic == "v_readlane_b32");
     }
-    if reads == 0 {
+    (reads != 0 || election && insns.iter().any(|i| i.mnemonic == "s_ff1_i32_b64" && i.src == [Opnd::ExecLo]))
+        && barriers_on_straight_path(&insns)
+}
+
+/// A single counted loop with its barrier immediately before the increment.
+/// The constant initialization must dominate every entrance, and no edge may
+/// skip the barrier to reach the update, comparison or latch.
+fn uniform_barrier_loop(insns: &[Insn], latch: usize, head: usize) -> bool {
+    let Some([barrier, add, cmp, branch]) = latch.checked_sub(3).and_then(|i| insns.get(i..=latch)) else {
+        return false;
+    };
+    let [Opnd::Sgpr(counter)] = add.dst.as_slice() else { return false };
+    if barrier.mnemonic != "s_barrier"
+        || barrier.offset < head
+        || branch.mnemonic != "s_cbranch_scc0"
+        || cmp.mnemonic != "s_cmp_eq_u32"
+        || !matches!(cmp.src.as_slice(), [reg, Opnd::ConstInt(1..=64)] if reg == &add.dst[0])
+        || add.mnemonic != "s_add_i32"
+        || add.src != [add.dst[0], Opnd::ConstInt(1)]
+    {
+        return false;
+    }
+    let before = insns.partition_point(|i| i.offset < head);
+    let writes = |i: &Insn| crate::rdna2::clobbers_scalar(i, *counter);
+    let Some(init) = insns[..before].iter().rposition(writes) else { return false };
+    insns[init].mnemonic == "s_mov_b32"
+        && insns[init].dst == add.dst
+        && insns[init].src == [Opnd::ConstInt(0)]
+        && !insns[init + 1..latch - 2].iter().any(writes)
+        && insns.iter().enumerate().all(|(j, op)| {
+            if op.enc != Enc::Sopp || Emitter::branch_cond(op.op).is_none() || j == latch {
+                return true;
+            }
+            let target = branch_pc(op);
+            j > init && target > op.pc() && !(barrier.pc() < target && target <= branch.pc())
+        })
+}
+
+/// Every workgroup barrier must be reached by all guest waves. A vote over
+/// one guest wave only proves convergence within that wave.
+pub(super) fn barriers_on_straight_path(insns: &[Insn]) -> bool {
+    if let Some(last) = insns.iter().rposition(|i| i.mnemonic == "s_barrier")
+        && insns[..last].iter().any(|i| i.mnemonic == "s_endpgm")
+    {
         return false;
     }
     let end = insns.last().map_or(0, |i| i.offset + i.dwords * 4);
     let offsets: BTreeSet<_> = insns.iter().map(|i| i.offset).chain([end]).collect();
     let barriers: Vec<_> = insns.iter().filter(|i| i.mnemonic == "s_barrier").map(|i| i.offset).collect();
     let mut loops = Vec::new();
-    for ins in &insns {
+    for (index, ins) in insns.iter().enumerate() {
         if ins.enc != Enc::Sopp || Emitter::branch_cond(ins.op).is_none() {
             continue;
         }
@@ -288,6 +364,7 @@ fn whole_wave_safe(ex: &ShaderExtract, threads: u32, split_exec: bool) -> bool {
         if barriers
             .iter()
             .any(|&at| if to <= ins.offset { to <= at && at <= ins.offset } else { ins.offset < at && at < to })
+            && !(to < ins.offset && uniform_barrier_loop(insns, index, to))
         {
             return false;
         }
@@ -356,10 +433,17 @@ fn split_exec_wave64(insns: &[Insn]) -> bool {
     insns.iter().enumerate().all(|(index, i)| !touches(i) || !i.mnemonic.ends_with("_b32") || paired.contains(&index))
 }
 
+fn unrecognized_shuffle(reason: &str) -> bool {
+    reason.starts_with("wave reduction at ") && reason.ends_with(": unrecognized DPP reduction shuffle")
+}
+
 /// The one-lane path recognizes wave32 row scans, but not this wave64 form.
 /// Do not replace it with a sum: run all four row-shift instructions, its mask
 /// changes and later lane reads exactly in the existing paired interpreter.
-fn row_scan_safe(ex: &ShaderExtract, threads: u32) -> bool {
+pub(super) fn takes_over_row_scan(ex: &ShaderExtract, threads: u32, reason: &str) -> bool {
+    if !unrecognized_shuffle(reason) {
+        return false;
+    }
     let insns = disassemble(&ex.isa);
     let rows = insns.windows(4).any(|ops| {
         ops.iter().zip([1, 2, 4, 8]).all(|(op, step)| {

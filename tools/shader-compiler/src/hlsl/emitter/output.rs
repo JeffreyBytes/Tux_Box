@@ -2,6 +2,14 @@
 use super::*;
 
 impl<'a> Emitter<'a> {
+    /// Whether a lowering addresses lanes by the group's thread coordinates.
+    pub(in crate::hlsl) fn uses_group_lane(&self) -> bool {
+        self.compute_swizzle
+            || self.indexed_lane
+            || self.single_wave32
+            || self.insns.iter().any(|i| i.op == OP_DPP_BINARY && group_extrema::destination_mask(i).is_some())
+    }
+
     pub(in crate::hlsl) fn push_helpers(&self, h: &mut String) {
         h.push_str(ALU_HELPERS);
         // v_cube*_f32 and cube image coordinates call these.
@@ -439,6 +447,10 @@ uint tb_fmac_half(uint a, uint b, uint c) {
                     writeln!(h, "ByteAddressBuffer raw_sbuf{slot} : register(t{}{space});", self.register_of(0, *slot));
             }
         }
+        if !self.heap_scene_loads.is_empty() {
+            h.push_str("ByteAddressBuffer tb_heap_scenes : register(t1, space901);\n");
+            h.push_str("uint tb_heap_scene(uint slot) { uint n = tb_heap_scenes.Load(0); uint base = tb_heap_scenes.Load(slot < n ? 4u * (1u + slot) : 0u); return slot < n ? base : 256u; }\n");
+        }
         if self.bvh_heap {
             // The runtime's console-format copies of the title's scenes.
             let _ = writeln!(h, "ByteAddressBuffer {} : register(t0, space901);", super::super::bvh_node::HEAP);
@@ -677,10 +689,8 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {{"
                 let _ = writeln!(h, "    uint tb_wave_tid = {lane};");
                 h.push_str("    tb_page_init(tb_wave_tid);\n");
             }
-            let masked_dpp =
-                self.insns.iter().any(|i| i.op == OP_DPP_BINARY && group_extrema::destination_mask(i).is_some());
             let remap_wave = self.resolve_wave32 && [tx, ty_, tz] != [32, 1, 1];
-            if !remap_wave && (self.compute_swizzle || self.indexed_lane || self.single_wave32 || masked_dpp) {
+            if !remap_wave && self.uses_group_lane() {
                 let _ = writeln!(h, "    uint tb_lane = {lane};");
             }
             if remap_wave {

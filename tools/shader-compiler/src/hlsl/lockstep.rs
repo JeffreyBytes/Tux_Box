@@ -32,7 +32,7 @@ pub(super) fn whole_wave_steps() -> bool {
     WHOLE_WAVE_STEPS.with(Cell::get)
 }
 
-fn stepped(run: impl FnOnce() -> Result<Translated, String>) -> Result<Translated, String> {
+fn stepped<T>(run: impl FnOnce() -> T) -> T {
     WHOLE_WAVE_STEPS.with(|c| c.set(true));
     let result = run();
     WHOLE_WAVE_STEPS.with(|c| c.set(false));
@@ -102,17 +102,28 @@ fn numbered_by_host_lane(hlsl: &str, wave: Option<u32>, group: [u32; 3]) -> bool
         && !other.iter().any(|name| hlsl.contains(name))
 }
 
-fn sweep(group: [u32; 3], run: impl FnOnce() -> Result<Translated, String>) -> Result<Translated, String> {
-    LANE_READS.with(|c| c.set(true));
-    LANE_SWEEP.with(|c| c.set(true));
-    let result = run();
-    LANE_SWEEP.with(|c| c.set(false));
-    LANE_READS.with(|c| c.set(false));
-    let translated = result?;
-    if !numbered_by_host_lane(&translated.hlsl, translated.required_wave_size, group) {
-        return Err("lane sweep: the thread number is not the host lane alone".into());
+/// Run complete wave32 waves in lockstep, numbered by host lane.
+pub(super) fn numbered_wave<T>(run: impl FnOnce() -> T) -> T {
+    LANE_SWEEP.with(|flag| {
+        let previous = flag.replace(true);
+        let result = retry(run);
+        flag.set(previous);
+        result
+    })
+}
+
+/// Try native lane reads in one host wave, then a shared exchange with
+/// whole-wave steps. The writer verifies the lane numbering during a sweep.
+pub(super) fn swizzle_loop<T>(group: [u32; 3], run: impl Fn() -> Result<T, String>) -> Result<T, String> {
+    if group.into_iter().try_fold(1u32, u32::checked_mul) == Some(32) {
+        let swept = numbered_wave(&run);
+        match swept {
+            Ok(result) => return Ok(result),
+            Err(e) if std::env::var_os("TB_DFDEBUG").is_some() => eprintln!("{e}"),
+            Err(_) => {}
+        }
     }
-    Ok(translated)
+    stepped(run)
 }
 
 /// A permute whose lanes might not reach it together.
@@ -141,24 +152,19 @@ pub(super) fn translate_outputs(
         // shared exchange with whole-wave steps in its loop only after them,
         // so a program either route takes keeps the one it had.
         let group = super::compute_group(ex);
-        let swept = if group.iter().product::<u32>() == 32 {
-            sweep(group, || translate_outputs_once(ex, feeds_ps, output_order, stencil_target))
-        } else {
-            Err(LANE_READ_IN_LOOP.to_string())
-        };
-        return swept
-            .or_else(|e| {
-                if std::env::var_os("TB_DFDEBUG").is_some() {
-                    eprintln!("{e}");
-                }
-                stepped(|| translate_outputs_once(ex, feeds_ps, output_order, stencil_target))
-            })
-            .or_else(|e| {
-                if std::env::var_os("TB_DFDEBUG").is_some() {
-                    eprintln!("{e}");
-                }
-                first
-            });
+        return swizzle_loop(group, || {
+            let translated = translate_outputs_once(ex, feeds_ps, output_order, stencil_target)?;
+            if lane_sweep() && !numbered_by_host_lane(&translated.hlsl, translated.required_wave_size, group) {
+                return Err("lane sweep: the thread number is not the host lane alone".into());
+            }
+            Ok(translated)
+        })
+        .or_else(|e| {
+            if std::env::var_os("TB_DFDEBUG").is_some() {
+                eprintln!("{e}");
+            }
+            first
+        });
     }
     if ex.stage != Stage::Compute
         || stencil_target.is_some()

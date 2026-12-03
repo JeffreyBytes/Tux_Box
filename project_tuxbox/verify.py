@@ -24,7 +24,7 @@ from .inspect import digest, export_table, image, launch_target
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "build"
-BASE_SUITES = ("cpu", "xmem", "xapu", "xgameruntime", "xcrdapi", "graphics", "graphics-abi", "guest-frame", "present", "lanes", "lanes-selftest", "lanes-shader-cache", "lanes-raster-tables", "lanes-compute-root", "lanes-compute-root-recovery", "lanes-compute-root-srv", "lanes-compute-root-constants", "lanes-large-dispatch", "lanes-late-pipeline", "lanes-bindless-compute", "lanes-compute-heap-stride", "lanes-benchmark",
+BASE_SUITES = ("cpu", "xmem", "xapu", "xgameruntime", "xcrdapi", "graphics", "graphics-abi", "guest-frame", "present", "lanes", "lanes-selftest", "lanes-shader-cache", "lanes-raster-tables", "lanes-compute-root", "lanes-compute-root-recovery", "lanes-compute-root-srv", "lanes-compute-root-constants", "lanes-large-dispatch", "lanes-late-pipeline", "lanes-bindless-compute", "lanes-compute-heap-stride", "lanes-compute-heap-scene", "lanes-benchmark",
                "cpu-benchmark", "d3d12-exports", "d3d12-features", "d3d12-indirect", "d3d12-queries", "d3d12-queues", "d3d12-tables",
                "d3d12-heaps", "d3d12-placement", "d3d12-copy-resource", "d3d12-draw", "d3d12-stream", "d3d12-frame-events",
                "d3d12-guids", "d3d12-signatures", "xg-provider", "lanes-descriptor-tail")
@@ -844,6 +844,79 @@ def lanes_compute_heap_stride(host, check, gpu_args, pci, memory_symbols):
                 host.env[name] = value
 
 
+def lanes_compute_heap_scene(host, check, gpu_args, pci, memory_symbols):
+    """Build two scenes and read them through a GPU-selected heap slot under the private root."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from .shader_prep import SOURCE_CACHE, compiler_tools
+
+    replies = []
+    errors = []
+
+    @contextmanager
+    def standalone(runner):
+        # The request contains the exact root the provider chose, including
+        # its index map. Publish validated standalone DXIL in this run only.
+        cache = (Path(runner.env["WINEPREFIX"]) / SOURCE_CACHE).parent
+        cache.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="run-", dir=cache) as directory:
+            session = Path(directory)
+            requests = session / "requests"
+            requests.mkdir()
+            stop = Event()
+            def compile_requests():
+                emitter, _, validator = compiler_tools()
+                while not stop.is_set():
+                    for request in requests.glob("*.dxbc"):
+                        if request.stem in replies:
+                            continue
+                        if digest(request) != request.stem:
+                            raise ValueError("scene shader request digest mismatch")
+                        unsigned, signed = session / "unsigned", session / "signed"
+                        subprocess.run([emitter, request, "--dxil-out", unsigned], check=True, timeout=30)
+                        subprocess.run([validator, unsigned, "-o", signed], check=True, timeout=30)
+                        signed.replace(session / (request.stem + ".cso"))
+                        replies.append(request.stem)
+                    stop.wait(0.01)
+            def serve():
+                try:
+                    compile_requests()
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    errors.append(str(error))
+            previous = runner.env.get("TUXBOX_SHADER_SESSION")
+            runner.env["TUXBOX_SHADER_SESSION"] = session.name
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(serve)
+                try:
+                    yield
+                finally:
+                    stop.set()
+                    if previous is None:
+                        runner.env.pop("TUXBOX_SHADER_SESSION", None)
+                    else:
+                        runner.env["TUXBOX_SHADER_SESSION"] = previous
+
+    settings = dict(TUXBOX_CONSOLE_STRUCTURES="1", TUXBOX_CONSOLE_BUILT="all",
+                    TUXBOX_NULL_PIPELINES="0", TUXBOX_DESCRIPTOR_HEAP_LIMIT="64")
+    saved = {k: host.env.get(k) for k in settings}
+    host.env.update(settings)
+    try:
+        check("lanes-compute-heap-scene", "lanes/lanes.exe",
+              ["--selftest", "compute-heap-scene", *gpu_args, "--report"],
+              rf"lanes-selftest PASS pci={pci} scenario=compute-heap-scene passed=1",
+              providers={"lanes/xmem.dll": memory_symbols, "lanes/GameInput.dll": ("#1",),
+                         "lanes/d3d12_xs.dll": ("D3D12XboxCreateDevice",)},
+              dependencies=("lanes/XboxBvhBuilder.dll",), config="lanes/MicrosoftGame.config", device_factory="xbox",
+              around=standalone, log_check=lambda _: errors[0] if errors else (
+                  None if replies else "the dispatch did not request standalone DXIL"))
+    finally:
+        for k, old in saved.items():
+            if old is None:
+                host.env.pop(k, None)
+            else:
+                host.env[k] = old
+
+
 def lanes_reflected_compute_root(host, check, gpu_args, pci, memory_symbols, scenario, program, *, slots,
                                  heap_limit=None, rooted=True):
     """Run a scenario whose program must be translated against a root the provider reflects."""
@@ -1604,6 +1677,8 @@ def verify(host, output, adapter, selected=None, samples=1, *, windows_dxc=None)
             lanes_large_dispatch(host, check, gpu_args, pci, memory_symbols)
         if "lanes-late-pipeline" in selected and host.backend == "proton":
             lanes_late_pipeline(host, check, gpu_args, pci, memory_symbols)
+        if "lanes-compute-heap-scene" in selected and host.backend == "proton":
+            lanes_compute_heap_scene(host, check, gpu_args, pci, memory_symbols)
         if "lanes-compute-heap-stride" in selected and host.backend == "proton":
             lanes_compute_heap_stride(host, check, gpu_args, pci, memory_symbols)
         run_together()
@@ -1771,6 +1846,7 @@ GATE_LABELS = {
     "lanes-mesh-heap-read": "A mesh program reads a heap buffer by index under a paged heap, through the index map of its root",
     "lanes-large-dispatch": "A console compute program dispatched with more than 65,535 groups in a dimension, split with its group IDs intact",
     "lanes-late-pipeline": "A console compute program whose driver compile misses the pipeline deadline runs once the finished compile replaces its stand-in",
+    "lanes-compute-heap-scene": "A heap-selected console scene returns its bounds and ray intersection",
     "lanes-compute-heap-stride": "A root-less console compute program reads a structured buffer by thread number, through the paged stride table",
     "lanes-bindless-compute-wide": "A direct-indexed compute program's heap UAV through the paged index map",
     "lanes-bindless-compute-constrained": "The same with fewer resident descriptors than the index it uses",

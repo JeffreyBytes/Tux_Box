@@ -582,6 +582,10 @@ impl Arena {
         Ok(arena)
     }
 
+    pub(crate) fn slot_count(&self) -> u32 {
+        self.count
+    }
+
     pub(crate) fn guest_stride(&self) -> usize {
         if self.inline { INLINE_BYTES } else { self.stride }
     }

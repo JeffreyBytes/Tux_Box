@@ -126,21 +126,34 @@ impl Lowering<'_, '_> {
         if !indexed {
             return if offset { self.read(block, &ins.src[0]) } else { Ok(self.dx.i32(0)) };
         }
-        let heap = matches!(self.res_of(i).as_deref(), Some([Res::HeapRaw(_)]));
+        let heap = match self.res_of(i).as_deref() {
+            Some(&[Res::HeapRaw(base)]) => Some(base),
+            _ => None,
+        };
         let dword = m.starts_with("buffer_load_dword")
             || m.starts_with("buffer_store_dword")
             || m.starts_with("buffer_atomic_");
-        if heap && em.heap_strides {
-            return Err(format!("direct: {m} with IDXEN through the stride table not ported"));
-        }
-        let stride = if heap { em.sibling_stride(ins) } else { None };
+        let stride = if let Some(base) = heap.filter(|_| em.heap_strides) {
+            if !m.starts_with("buffer_load_dword") {
+                return Err(format!("direct: {m} with IDXEN through the stride table not ported"));
+            }
+            // Resource analysis proved that the four words still form this
+            // descriptor. Word 1 carries the guest slot's stride from heap_load.
+            let reg = u8::try_from(base + 1).map_err(|_| "direct: heap stride register")?;
+            let word = self.body.read(super::ir::Reg::S(reg), block);
+            let shift = self.dx.i32(16);
+            let stride = self.bin(block, BinOp::LShr, word, shift);
+            let mask = self.dx.i32(0x3fff);
+            Some(self.bin(block, BinOp::And, stride, mask))
+        } else {
+            heap.and_then(|_| em.sibling_stride(ins)).map(|bytes| self.dx.i32(bytes))
+        };
         if (stride.is_none() && !em.raw_byte_index.contains(&ins.offset)) || !dword {
             return Err(format!("direct: {m} with IDXEN and no known stride"));
         }
         let mut index = self.read(block, &ins.src[0])?;
         if let Some(stride) = stride {
-            let k = self.dx.i32(stride);
-            index = self.bin(block, BinOp::Mul, index, k);
+            index = self.bin(block, BinOp::Mul, index, stride);
         }
         if !offset {
             return Ok(index);

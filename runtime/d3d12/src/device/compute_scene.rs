@@ -63,6 +63,9 @@ fn bindings(shader: &[u8]) -> Option<Vec<Binding>> {
     let psv = shader.get(part.offset..part.offset.checked_add(part.size)?)?;
     let after_runtime = psv.get(4usize.checked_add(word(psv, 0)? as usize)?..)?;
     let count = word(after_runtime, 0)? as usize;
+    if count == 0 {
+        return Some(Vec::new());
+    }
     let stride = word(after_runtime, 4)? as usize;
     if stride < 24 {
         return None;
@@ -284,6 +287,8 @@ pub(crate) enum BvhPlan {
     Nodes,
     /// Raw t0 and b0: the nodes and each scene's offset among them.
     NodesAndOffsets,
+    IndexedNodes,
+    IndexedNodesAndOffsets,
 }
 
 impl BvhPlan {
@@ -292,13 +297,18 @@ impl BvhPlan {
         match self {
             Self::None => 0,
             Self::Nodes => 1,
-            Self::NodesAndOffsets => 2,
+            Self::NodesAndOffsets | Self::IndexedNodes => 2,
+            Self::IndexedNodesAndOffsets => 3,
         }
     }
 
     /// Whether the program declares the offsets at b0.
     fn offsets(self) -> bool {
-        self == Self::NodesAndOffsets
+        matches!(self, Self::NodesAndOffsets | Self::IndexedNodesAndOffsets)
+    }
+
+    fn indexed(self) -> bool {
+        matches!(self, Self::IndexedNodes | Self::IndexedNodesAndOffsets)
     }
 }
 
@@ -318,6 +328,8 @@ pub(crate) fn bvh_bindings(guest: &[Binding], host: &[Binding]) -> Option<BvhPla
     // DXC drops a declaration the program never reads, so a walk that reaches
     // its nodes without the scene offsets declares only the nodes.
     match private.as_slice() {
+        [(RAW_SRV, 0, 0), (RAW_SRV, 1, 1)] => Some(BvhPlan::IndexedNodes),
+        [(CBV, 0, 0), (RAW_SRV, 0, 0), (RAW_SRV, 1, 1)] => Some(BvhPlan::IndexedNodesAndOffsets),
         [(RAW_SRV, 0, 0)] => Some(BvhPlan::Nodes),
         [(CBV, 0, 0), (RAW_SRV, 0, 0)] => Some(BvhPlan::NodesAndOffsets),
         _ => None,
@@ -329,14 +341,15 @@ pub(crate) fn bvh_bindings(guest: &[Binding], host: &[Binding]) -> Option<BvhPla
 #[derive(Clone)]
 pub(crate) struct BvhHeap {
     nodes: ID3D12Resource,
+    pub(crate) indexed: bool,
     /// Scene offsets, which only a program declaring b0 receives.
     bases: Option<ID3D12Resource>,
 }
 
 impl BvhHeap {
-    fn new(device: &ID3D12Device, offsets: bool) -> Result<Self> {
+    fn new(device: &ID3D12Device, plan: BvhPlan) -> Result<Self> {
         let nodes = super::blas::upload_buffer(device, BVH_BYTES)?;
-        let bases = offsets.then(|| super::blas::upload_buffer(device, 256)).transpose()?;
+        let bases = plan.offsets().then(|| super::blas::upload_buffer(device, 256)).transpose()?;
         // SAFETY: every upload buffer is mapped whole and written within its size.
         unsafe {
             let mut at = core::ptr::null_mut();
@@ -351,7 +364,7 @@ impl BvhHeap {
                 bases.Unmap(0, None);
             }
         }
-        Ok(Self { nodes, bases })
+        Ok(Self { nodes, bases, indexed: plan.indexed() })
     }
 
     /// Bind the nodes, and the offsets when the program declares them, at the
@@ -364,6 +377,13 @@ impl BvhHeap {
         // SAFETY: `list` is open (`# Safety`) and each buffer is live; the calls take addresses.
         unsafe {
             list.SetComputeRootShaderResourceView(slot, self.nodes.GetGPUVirtualAddress());
+            if self.indexed {
+                // Word zero of the empty node buffer is also an empty table's count.
+                list.SetComputeRootShaderResourceView(
+                    slot + 1 + u32::from(self.offsets()),
+                    self.nodes.GetGPUVirtualAddress(),
+                );
+            }
             if let Some(bases) = &self.bases {
                 list.SetComputeRootConstantBufferView(slot + 1, bases.GetGPUVirtualAddress());
             }
@@ -652,10 +672,11 @@ pub(super) fn private_root(
             let d = desc.Anonymous.Desc_1_1;
             (d.NumParameters, d.pParameters, d.NumStaticSamplers, d.Flags)
         };
-        if ptr.is_null() || count == 0 {
+        if ptr.is_null() && count != 0 {
             return Err(E_INVALIDARG.into());
         }
-        let mut params = core::slice::from_raw_parts(ptr, count as usize).to_vec();
+        let mut params =
+            if count == 0 { Vec::new() } else { core::slice::from_raw_parts(ptr, count as usize).to_vec() };
         let binding = scene_sources(&params, &layout, bvh);
         crate::diagnostics::log_once(&Once::new(), || {
             let hash = super::shader_cache::source_digest(&bytes[base.payload.clone()]).unwrap_or_default();
@@ -683,18 +704,18 @@ pub(super) fn private_root(
         }
         // Append exactly the console BVH bindings the program declares: the
         // nodes at t0 and, when it reads them, the offsets at b0.
-        let bvh_parameters: &[D3D12_ROOT_PARAMETER_TYPE] = match bvh {
-            BvhPlan::None => &[],
-            BvhPlan::Nodes => &[D3D12_ROOT_PARAMETER_TYPE_SRV],
-            BvhPlan::NodesAndOffsets => &[D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_CBV],
-        };
-        for &parameter in bvh_parameters {
+        let bvh_parameters = [
+            (bvh != BvhPlan::None, D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+            (bvh.offsets(), D3D12_ROOT_PARAMETER_TYPE_CBV, 0),
+            (bvh.indexed(), D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
+        ];
+        for (_, parameter, register) in bvh_parameters.into_iter().filter(|entry| entry.0) {
             params.push(D3D12_ROOT_PARAMETER1 {
                 ParameterType: parameter,
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
                 Anonymous: D3D12_ROOT_PARAMETER1_0 {
                     Descriptor: D3D12_ROOT_DESCRIPTOR1 {
-                        ShaderRegister: 0,
+                        ShaderRegister: register,
                         RegisterSpace: BVH_SPACE,
                         Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
                     },
@@ -717,13 +738,13 @@ pub(super) fn private_root(
         let console =
             if bvh.offsets() { console_sources(source, original.payload(), &guest).into() } else { Arc::from([]) };
         Ok(Some(SceneRoot {
-            serialized: base.bytes.clone(),
+            serialized: Arc::from(bytes),
             program,
             native: device.CreateRootSignature(node_mask, bytes)?,
             original,
             sources: binding.into(),
             appended: count,
-            bvh: (bvh != BvhPlan::None).then(|| BvhHeap::new(device, bvh.offsets())).transpose()?,
+            bvh: (bvh != BvhPlan::None).then(|| BvhHeap::new(device, bvh)).transpose()?,
             console,
         }))
     }

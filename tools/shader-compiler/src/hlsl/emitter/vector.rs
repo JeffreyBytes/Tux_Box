@@ -202,7 +202,8 @@ impl<'a> Emitter<'a> {
             let (lo, hi, saved) = (r(&s[0])?, r(&s[1])?, r(&s[2])?);
             let t = self.tmp;
             self.tmp += 1;
-            self.line(&format!("bool t{t}on = ({saved} & 1u) != 0u;"));
+            let bit = if self.resolve_wave32 { "tb_lane_bit" } else { "1u" };
+            self.line(&format!("bool t{t}on = ({saved} & {bit}) != 0u;"));
             self.line(&format!("uint t{t}a = t{t}on ? {lo} : 0u, t{t}b = t{t}on ? {hi} : 0u;"));
             self.line(&format!("uint t{t}l = WaveActiveSum(t{t}a & 0xffffu), t{t}h = WaveActiveSum(t{t}a >> 16), t{t}w = WaveActiveSum(t{t}b);"));
             self.line(&format!("uint t{t}lo = t{t}l + (t{t}h << 16);"));

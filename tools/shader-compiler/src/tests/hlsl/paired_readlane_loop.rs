@@ -62,6 +62,10 @@ fn readlane_nonuniform_loop_selects_paired_execution_without_relaxing_the_ordina
         let shader = program(group, LOOP);
         ordinary_refusal(&shader);
         let explicit = translate_paired_wave64(&shader).expect("paired wave executes a scalar read as one");
+        for wave32_host in [false, true] {
+            let direct = translate_compute_dxil(&shader, wave32_host).expect("standalone paired loop");
+            assert_eq!(&direct.bytes, explicit.direct.as_ref().unwrap());
+        }
         for translated in [translate(&shader), translate_for_wave32_host(&shader)] {
             let translated = translated.expect("select the proven paired route after ordinary loop refusal");
             assert_eq!(translated.required_wave_size, Some(32));
@@ -175,5 +179,9 @@ fn paired_readlane_loop_allows_an_early_end_only_after_the_last_group_barrier() 
     let at = later_barrier.len() - 2;
     later_barrier[at] = 0xbf8a0000;
     let unsafe_shader = program([128, 1, 1], &later_barrier);
-    assert!(!takes_over(&unsafe_shader, &ordinary_refusal(&unsafe_shader)));
+    let refusal = ordinary_refusal(&unsafe_shader);
+    assert!(!takes_over(&unsafe_shader, &refusal));
+    for wave32_host in [false, true] {
+        assert_eq!(translate_compute_dxil(&unsafe_shader, wave32_host).err(), Some(refusal.clone()));
+    }
 }

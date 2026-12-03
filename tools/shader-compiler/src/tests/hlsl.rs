@@ -1038,6 +1038,32 @@ fn mixed_lane_wave32_preserves_width_and_encoding_guards() {
 }
 
 #[test]
+fn mixed_wave32_directly_reads_a_constant_lane_of_an_ordinary_vgpr() {
+    let words = [
+        0xd4c2_000bu32,
+        0x0201_0100, // v_cmp_eq_u32 s11, v0, 0
+        0xbe85_038b, // s_mov_b32 s5, 11
+        0xd761_0001,
+        0x0201_1608, // v_writelane_b32 v1, s8, 11
+        0xd760_0007,
+        0x0200_0b01, // v_readlane_b32 s7, v1, s5
+        0xd760_0009,
+        0x0201_3f00, // v_readlane_b32 s9, v0, 31
+        0xbf81_0000,
+    ];
+    let mut ex = pixel_wave_test_extract();
+    ex.stage = Stage::Compute;
+    ex.isa = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    for group in [[32, 1, 1], [8, 4, 1]] {
+        ex.psv_threads = Some(group);
+        let comparison = translate(&ex).unwrap().direct.unwrap();
+        for wave32_host in [false, true] {
+            assert_eq!(translate_compute_dxil(&ex, wave32_host).unwrap().bytes, comparison);
+        }
+    }
+}
+
+#[test]
 fn mixed_lane_wave32_refuses_unverified_control_flow() {
     let words = [
         0xd4c2_000b,

@@ -3,6 +3,7 @@
 //! (`tex{slot}`, `uav{slot}`).
 use super::Lowering;
 use super::dx::{Kind, Resource};
+use super::ir::Reg;
 use crate::hlsl::Res;
 use crate::rdna2::Opnd;
 use tuxbox_dxil::module::{Attr, BinOp, Cast, Instruction, Predicate, Value};
@@ -529,8 +530,8 @@ impl Lowering<'_, '_> {
             let direction = self.cube_direction(block, coords[0], coords[1], coords[2]);
             coords[..3].copy_from_slice(&direction);
         }
-        let texture = match texture_res {
-            Ok(slot) => self.image_handle(slot, false, dim)?.0,
+        let (block, texture) = match texture_res {
+            Ok(slot) => (block, self.image_handle(slot, false, dim)?.0),
             Err(src) => {
                 use crate::hlsl::HeapView as V;
                 let view = match dim {
@@ -541,7 +542,7 @@ impl Lowering<'_, '_> {
                     4 => V::Tex1DArray,
                     _ => V::Tex2DArray,
                 };
-                self.heap_handle(block, view, src)?
+                self.heap_image_handle(block, view, src)?
             }
         };
         let sampler = match sampler_res {
@@ -713,8 +714,8 @@ impl Lowering<'_, '_> {
         let ins = &em.insns[i];
         let w1 = ins.raw.get(1).copied().unwrap_or(0);
         let (a16, d16) = ((w1 >> 30) & 1 != 0, (w1 >> 31) & 1 != 0);
-        if ins.raw[0] >> 16 & 3 != 0 || d16 || em.heap_writes {
-            return Err("direct: heap image_store with TFE, LWE, D16 or write notes not ported".into());
+        if ins.raw[0] >> 16 & 3 != 0 || d16 {
+            return Err("direct: heap image_store with TFE, LWE or D16 not ported".into());
         }
         let store_ty = em.heap_store_ty.get(&i).copied().unwrap_or(1);
         let (ncoord, view) = match (dim, store_ty) {
@@ -771,7 +772,7 @@ impl Lowering<'_, '_> {
                 n += 1;
             }
         }
-        let handle = self.heap_handle(block, view, src)?;
+        let (block, handle) = self.heap_image_handle(block, view, src)?;
         let (void, handle_ty, i8) = (self.dx.t.void, self.dx.t.handle, self.dx.t.i8);
         let ty = if float { self.dx.t.f32 } else { i32 };
         let name = if float { "dx.op.textureStore.f32" } else { "dx.op.textureStore.i32" };
@@ -782,9 +783,14 @@ impl Lowering<'_, '_> {
             67,
             &[handle, coords[0], coords[1], coords[2], values[0], values[1], values[2], values[3], write_mask],
         );
-        self.in_exec(block, |l, inside| {
+        self.in_exec_then(block, |l, inside| {
             l.body.push(inside, call, Some(void));
-            Ok(())
+            if em.heap_writes {
+                let reg = u8::try_from(src).map_err(|_| "direct: heap index register")?;
+                let bit = l.body.read(Reg::HeapWriteBit(reg), inside);
+                return l.note_heap_bit(inside, bit, 0);
+            }
+            Ok(inside)
         })
     }
 
@@ -862,8 +868,8 @@ impl Lowering<'_, '_> {
         if fields == 0 || (w1 >> 30) & 3 != 0 || u32::from(ins.aux.mask) & !allowed != 0 {
             return Err("direct: image_get_resinfo form not ported".into());
         }
-        let handle = match texture {
-            Ok(slot) => self.image_handle(slot, false, dim)?.0,
+        let (block, handle) = match texture {
+            Ok(slot) => (block, self.image_handle(slot, false, dim)?.0),
             Err(src) => {
                 use crate::hlsl::HeapView as V;
                 let view = match dim {
@@ -874,7 +880,7 @@ impl Lowering<'_, '_> {
                     4 => V::Tex1DArray,
                     _ => V::Tex2DArray,
                 };
-                self.heap_handle(block, view, src)?
+                self.heap_image_handle(block, view, src)?
             }
         };
         let mip = self.read(block, &ins.src[0])?;
@@ -1029,7 +1035,7 @@ impl Lowering<'_, '_> {
         let guard = |l: &mut Self, v: Value| if v == undef { v } else { l.select(block, active, v, zero) };
         let coords: Vec<Value> = coords.iter().map(|&v| guard(self, v)).collect();
         let mip = guard(self, mip);
-        let handle = self.heap_handle(block, view, src)?;
+        let (block, handle) = self.heap_image_handle(block, view, src)?;
         let float = !(uint || int);
         let (ret, handle_ty) = (if float { self.dx.t.ret_f32 } else { self.dx.t.ret_i32 }, self.dx.t.handle);
         let name = if float { "dx.op.textureLoad.f32" } else { "dx.op.textureLoad.i32" };

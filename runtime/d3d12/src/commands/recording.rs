@@ -661,9 +661,9 @@ impl Recording {
                 }
                 self.indexed_arenas.push(arena.clone());
             }
-            let scene = scenes
-                .as_ref()
-                .and_then(|(vas, geometry)| self.bindings.scene_root().map(|root| (root, vas.as_slice(), *geometry)));
+            let scene = scenes.as_ref().and_then(|(vas, geometry, console)| {
+                self.bindings.scene_root().map(|root| (root, vas.as_slice(), *geometry, *console))
+            });
             if let Err(error) = self.bindings.with_reflected_table::<true>(
                 table,
                 list,
@@ -681,7 +681,7 @@ impl Recording {
                 dispatch,
             ) {
                 self.table_refusal("compute dispatch with a reflected table", error.code());
-            } else if let Some((root, vas, _)) = scene {
+            } else if let Some((root, vas, ..)) = scene {
                 crate::diagnostics::log_once(&root.program.first_dispatch, || {
                     format!(
                         "recorded inline compute shader {} dispatch with scene GPU VA {:#x} through a reflected table",
@@ -710,11 +710,8 @@ impl Recording {
             }
             return;
         }
-        let result = self.inline_scenes(list).map(|(vas, geometry)| {
+        let result = self.inline_scenes(list).map(|(vas, geometry, console)| {
             let Some(root) = self.bindings.scene_root() else { return };
-            let console = root.bvh.as_ref().and_then(|_| {
-                self.bindings.console_scenes(list, root, self.descriptor_arena.as_ref(), &self.resources)
-            });
             // SAFETY: the active list is open, as `dispatch_scene` requires.
             unsafe { self.bindings.dispatch_scene(&self.active.native, root, &vas, geometry, console, dispatch) };
             crate::diagnostics::log_once(&root.program.first_dispatch, || {
@@ -733,7 +730,7 @@ impl Recording {
     /// Resolve the native scenes the bound ray-query program reads and keep
     /// them alive with the list: their GPU addresses, in private register
     /// order, and the geometry tables of a single scene.
-    fn inline_scenes(&mut self, list: &List) -> windows::core::Result<(Vec<u64>, Option<[u64; 2]>)> {
+    fn inline_scenes(&mut self, list: &List) -> windows::core::Result<super::compute_bindings::BoundScenes> {
         let scene = self.bindings.scene_resource(list, self.descriptor_arena.as_ref(), &mut self.descriptor_leases)?;
         let bvh: Vec<ID3D12Resource> = self
             .bindings
@@ -756,7 +753,15 @@ impl Recording {
             self.scene_commands.try_reserve(1).map_err(|_| E_OUTOFMEMORY)?;
             self.scene_commands.push(raytracing::SceneCommand::Check(scene));
         }
-        Ok((vas, geometry))
+        let root = self.bindings.scene_root().ok_or(E_INVALIDARG)?;
+        let console = self.bindings.console_binding(
+            list,
+            root,
+            self.descriptor_arena.as_ref(),
+            &self.resources,
+            &mut self.scene_commands,
+        )?;
+        Ok((vas, geometry, console))
     }
 
     pub(super) fn draw(&mut self, list: &List, rasterizes: bool, draw: impl FnOnce(&ID3D12GraphicsCommandList)) {

@@ -9,7 +9,7 @@ use tuxbox_dxbc::rootsig::{RootParam, RootParamKind};
 /// s4 = s4 << 5; s[8:15] = heap[s4]; image_store v0, v[1:2], s[8:15] dmask:0x1 dim:2D.
 const STORE: [u32; 5] = [0x8f04_8504, 0xf40c_0205, 0x0800_0000, 0xf020_1108, 0x0002_0001];
 
-fn lower(words: &[u32], bitmap: bool) -> String {
+fn extract(words: &[u32], bitmap: bool) -> crate::ShaderExtract {
     let mut ex = heap_extract(&words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>());
     if bitmap {
         ex.root_sig
@@ -18,6 +18,11 @@ fn lower(words: &[u32], bitmap: bool) -> String {
             .params
             .push(RootParam { visibility: 0, kind: RootParamKind::Descriptor { kind: 4, register: 0, space: 32766 } });
     }
+    ex
+}
+
+fn lower(words: &[u32], bitmap: bool) -> String {
+    let ex = extract(words, bitmap);
     let insns = disassemble(&ex.isa);
     let mut em = Emitter::new(&ex, insns.clone());
     em.resolve_resources().unwrap();
@@ -81,4 +86,30 @@ fn a_heap_buffer_read_is_not_noted() {
     // memory is an import. s[8:11] = heap[s4] as a buffer: s_buffer_load.
     let hlsl = lower(&STORE, true);
     assert!(!hlsl.contains("tb_note_heap_read(0xffffffffu)"), "{hlsl}");
+}
+
+#[test]
+fn standalone_image_store_and_load_accept_the_heap_bitmap_root() {
+    for mut words in [STORE.to_vec(), LOAD.to_vec()] {
+        words.push(0xbf81_0000); // s_endpgm
+        let translate = |bitmap| crate::hlsl::translate_compute_dxil(&extract(&words, bitmap), false).unwrap().bytes;
+        assert_ne!(translate(false), translate(true));
+    }
+}
+
+#[test]
+fn a_masked_heap_store_can_leave_only_bound_bitmap_accesses() {
+    let features = |masked| {
+        let mut words = STORE.to_vec();
+        if masked {
+            words.insert(3, 0xbefe_0380); // s_mov_b32 exec_lo, 0
+        }
+        words.push(0xbf81_0000);
+        let bytes = crate::hlsl::translate_compute_dxil(&extract(&words, true), false).unwrap().bytes;
+        let container = tuxbox_dxbc::Dxbc::parse(&bytes).unwrap();
+        let part = container.chunk(b"SFI0").unwrap();
+        u64::from_le_bytes(bytes[part.offset..part.offset + part.size].try_into().unwrap())
+    };
+    assert_ne!(features(false) & (1 << 25), 0);
+    assert_eq!(features(true) & (1 << 25), 0);
 }

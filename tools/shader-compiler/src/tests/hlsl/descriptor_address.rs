@@ -215,3 +215,93 @@ fn a_write_before_the_else_runs_in_some_lanes_only() {
 fn a_write_before_exec_is_restored_is_not_an_arm() {
     assert!(!arm(&[SAVE_EXEC, FLOAT_WRITE, RESTORE]));
 }
+
+#[test]
+fn a_buffer_load_overwrites_the_old_address_in_its_destination() {
+    // The buffer index v1 is one word. v2 used to hold the low word of
+    // another address and now receives the loaded data.
+    let ex = program(&[
+        &DESCRIPTOR,
+        &LOW,
+        &HIGH,
+        &COPY_ADDRESS,
+        &FLAT_LOAD,
+        &[0xe0301000, 0x80020201, WAIT, 0x360404a0], // buffer_load_dword v2, v1, s[8:11], 0 offen; v_and_b32 v2, 32, v2
+    ]);
+    translate_compute_dxil(&ex, false).expect("the mask reads buffer data");
+}
+
+#[test]
+fn a_heap_selected_scene_uses_the_dispatch_scene_table() {
+    let words = [
+        0x8f04_8504,
+        0xf408_0205,
+        0x0800_0000, // s[8:11] = heap[s4 << 5]
+        MASK_WORD1[0],
+        MASK_WORD1[1],
+        PAGE,
+        0xf198_9f07,
+        0x0003_1e18,
+        0x0302_0107,
+        0x0806_0504,
+        0x0000_0a09,
+        WAIT,
+        0x7e0e_031e,
+        END,
+    ];
+    let ex = super::heap_resinfo::heap_extract(&words.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>());
+    let hlsl = translate(&ex).unwrap().hlsl;
+    assert!(hlsl.contains("register(t1, space901)"));
+    assert!(hlsl.contains("s8 = tb_heap_scene("));
+    assert!(hlsl.contains("s9 = 0u;"));
+    translate_compute_dxil(&ex, false).unwrap();
+}
+
+#[test]
+fn an_unrelated_heap_page_in_a_ray_shader_is_not_a_scene() {
+    // The first fetch reaches the node test. The second is an ordinary
+    // buffer whose page is used for a scalar load, under the same shader.
+    let words = [
+        0x8f04_8504,
+        0xf408_0201,
+        0x0800_0000,
+        MASK_WORD1[0],
+        MASK_WORD1[1],
+        PAGE,
+        0xf198_9f07,
+        0x0003_1e18,
+        0x0302_0107,
+        0x0806_0504,
+        0x0000_0a09,
+        WAIT,
+        0x7e0e_031e,
+        0x8f06_8506,
+        0xf408_0201,
+        0x0c00_0000,
+        MASK_WORD1[0],
+        MASK_WORD1[1],
+        PAGE,
+        COPY_PAGE,
+        ZERO_HIGH,
+        BASE,
+        FIELD,
+        SCALAR_LOAD[0],
+        SCALAR_LOAD[1],
+        WAIT,
+        KEEP_SCALAR,
+        END,
+    ];
+    let mut ex = super::heap_resinfo::heap_extract(&words.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>());
+    ex.fssm = super::heap_resinfo::fssm_rows(&[[5, 0, 1, 0, 2]]);
+    let reason = translate(&ex).err();
+    assert!(reason.as_deref().is_some_and(|r| r.contains("does not reach a BVH node test")), "{reason:?}");
+}
+
+#[test]
+fn a_wide_scalar_load_overwrites_the_heap_address_pair() {
+    let words = [0xf410_000a, 0xfa00_0000, MASK_WORD1[0], MASK_WORD1[1], PAGE];
+    let isa = words.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+    let insns = tuxbox_dxbc::rdna2::disassemble(&isa);
+    assert_eq!(insns[0].mnemonic, "s_load_dwordx16");
+    assert!(!heap_page(&insns, 8));
+}

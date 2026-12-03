@@ -29,8 +29,8 @@ pub fn translate_compute_dxil(ex: &ShaderExtract, wave32_host: bool) -> Result<C
         return Err("direct: split dispatch group base is not supported".into());
     }
     let dims @ [_, _, z] = compute_group(ex);
-    let total = dims.into_iter().try_fold(1u32, u32::checked_mul);
-    if !matches!(total, Some(1..=1024)) || z > 64 {
+    let total = dims.into_iter().try_fold(1u32, u32::checked_mul).unwrap_or(0);
+    if !(1..=1024).contains(&total) || z > 64 {
         return Err(format!("direct: invalid compute group dimensions {dims:?}"));
     }
     if ex.resources.is_empty() && crate::rdna2::empty_dispatch(&ex.isa) {
@@ -53,6 +53,31 @@ pub fn translate_compute_dxil(ex: &ShaderExtract, wave32_host: bool) -> Result<C
     };
     let bytes = match lower(insns) {
         Err(reason) if reason == lockstep::DISPATCHED_VOTE => lockstep::without_guards(|| lower(disassemble(&ex.isa)))?,
+        Err(reason) if reason == lockstep::LANE_READ_IN_LOOP => {
+            match lockstep::swizzle_loop(dims, || lower(disassemble(&ex.isa))) {
+                Ok(bytes) => bytes,
+                Err(_) if paired_wave64::takes_over(ex, &reason) => paired_wave64::lower_taken_over(ex, &reason)?,
+                Err(_) => return Err(reason),
+            }
+        }
+        Err(reason)
+            if reason == lockstep::PERMUTE_BEHIND_BRANCH
+                || total == 32 && indexed_lane::read_in_nonuniform_loop(&reason) =>
+        {
+            // Every host lane participates in the read, including lanes outside guest EXEC.
+            // Preparation proves that scalar branches and mask operations stay wave-wide.
+            lockstep::numbered_wave(|| lower(disassemble(&ex.isa)))?
+        }
+        Err(reason) if reason == paired_wave64::INCOMPLETE_WAVE64 && total < 64 => {
+            paired_wave64::lower_taken_over(ex, &reason)?
+        }
+        Err(reason)
+            if paired_wave64::takes_over_wave_control(ex, total, &reason)
+                || paired_wave64::takes_over_row_scan(ex, total, &reason)
+                || reason.starts_with("v_readlane_b32 at ") && paired_wave64::takes_over(ex, &reason) =>
+        {
+            paired_wave64::lower_taken_over(ex, &reason)?
+        }
         result => result?,
     };
     Ok(ComputeDxil { bytes, model: direct::MODEL })

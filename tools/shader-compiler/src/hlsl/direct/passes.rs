@@ -70,7 +70,12 @@ impl Lowering<'_, '_> {
         let end = self.dx.i32(to(exit));
         let running = self.compare(header, Predicate::Ne, pc, end);
         let count = self.read(header, &passes.guard)?;
-        let cap = self.dx.i32(crate::loop_guard::dispatch_cap(crate::Stage::Compute));
+        let limit = if self.em.paired {
+            crate::hlsl::paired_wave64::PAIRED_ITERATION_LIMIT
+        } else {
+            crate::loop_guard::dispatch_cap(crate::Stage::Compute)
+        };
+        let cap = self.dx.i32(limit);
         let within = self.compare(header, Predicate::Ult, count, cap);
         let one = self.dx.i32(1);
         let more = self.bin(header, BinOp::Add, count, one);

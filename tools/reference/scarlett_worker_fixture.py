@@ -6,7 +6,7 @@ import struct
 import zlib
 
 def pack(words):return struct.pack("<"+"I"*len(words),*words)
-def container(code,width=64,resources=()):
+def container(code,width=64,resources=(),height=1):
  image=bytearray(0x170)
  def q(at,v):struct.pack_into("<Q",image,at,v)
  q(0,6)
@@ -14,7 +14,7 @@ def container(code,width=64,resources=()):
  q(0x80,0x170);q(0x88,len(code)*4);q(0xe0,0x100)
  struct.pack_into("<II",image,0xe8,1,26)
  struct.pack_into("<H",image,0x112,6);image[0x114:0x11a]=b"Sprite";image[0x134:0x13c]=b"MainFake"
- struct.pack_into("<4I",image,0x160,0,width,1,1)
+ struct.pack_into("<4I",image,0x160,0,width,height,1)
  image.extend(pack(code))
  fssm=b"FSSM"+pack([0x101])+struct.pack("<Q",len(image))+image
  compressed=zlib.compress(fssm)
@@ -22,15 +22,15 @@ def container(code,width=64,resources=()):
  xdat=b"XDAT"+pack([2,36,13,60,len(section),7,60+((len(section)+3)//4)*4,4])+section
  xdat+=bytes((-len(xdat))%4)+b"NOBC"
  body=pack([0x50060,(24+len(xdat))//4])+b"DXIL"+pack([0x100,16+len(xdat)-4,4])+xdat
- info=bytearray(48);info[24]=5;struct.pack_into("<3I",info,36,width,1,1)
+ info=bytearray(48);info[24]=5;struct.pack_into("<3I",info,36,width,height,1)
  psv=pack([48])+info+pack([len(resources)])
  if resources:psv+=pack([16,*[word for row in resources for word in row]])
  chunks=[b"DXIL"+pack([len(body)])+body,b"PSV0"+pack([len(psv)])+psv]
  return b"DXBC"+bytes(16)+pack([1,40+sum(map(len,chunks)),2,40,40+len(chunks[0])])+b"".join(chunks)
 
-def uav_shader(code, width=64):
+def uav_shader(code, width=64, height=1):
     """Package synthetic ISA and optional trailing table data with a root table for u0."""
-    shader = container(code, width=width, resources=[(7, 0, 0, 0)])
+    shader = container(code, width=width, height=height, resources=[(7, 0, 0, 0)])
     # Extend the fixture's two-chunk directory with a root table for UAV u0.
     root = b"RTS0" + pack([64, 1, 1, 24, 0, 0, 0, 0, 0, 36, 1, 44, 1, 1, 0, 0, 0])
     first, second = struct.unpack_from("<II", shader, 32)

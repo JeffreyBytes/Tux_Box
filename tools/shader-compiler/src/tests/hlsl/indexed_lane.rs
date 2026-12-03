@@ -425,6 +425,22 @@ fn f1_non_uniform_branch_skipping_a_readlane_loop_takes_the_whole_wave_and_prior
     assert!(kept.hlsl.contains("WaveActiveAnyTrue((exec_lo & 1u) != 0u)"), "{}", kept.hlsl);
     assert!(kept.hlsl.contains("WaveReadLaneAt(") && !kept.hlsl.contains("tb_swizzle"), "{}", kept.hlsl);
 
+    for group in [[32, 1, 1], [8, 4, 1]] {
+        let shader = compute_shader(group, &skip_loop, None);
+        for wave32_host in [false, true] {
+            crate::hlsl::translate_compute_dxil(&shader, wave32_host).expect("whole-wave lane read in direct DXIL");
+        }
+    }
+
+    // Consuming the per-lane copy of EXEC as an integer breaks the lockstep proof.
+    // s_add_u32 s15, exec_lo, 1
+    let mixed = [&[0x800f817e][..], &skip_loop].concat();
+    let shader = compute_shader([32, 1, 1], &mixed, None);
+    assert_eq!(
+        crate::hlsl::translate_compute_dxil(&shader, false).err().as_deref(),
+        Some("whole-wave lane reads: masks and numbers mix")
+    );
+
     // F1b: Preceding non-uniform loop would desync function-wide `tb_guard` before barrier loop.
     let prior_non_uniform = [
         0x7e02_0300, // 0x00: L0: v_mov_b32 v1, v0

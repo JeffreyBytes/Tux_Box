@@ -40,6 +40,7 @@ impl<'a> Emitter<'a> {
             || self.ex.root_sig.as_ref().is_some_and(|r| !r.static_samplers.is_empty())
             || (self.ex.stage == Stage::Compute && self.ex.root_sig.as_ref().is_some_and(|r| !r.static_samplers.is_empty())
                 && self.ex.resources.iter().filter(|r| r.res_type == 1).count() > 1);
+        let block_end = range.end;
         for idx in range {
             if let Some(r) = dbg_reg {
                 let cur = sym.get(&r).copied();
@@ -608,6 +609,19 @@ impl<'a> Emitter<'a> {
                             }
                             sym.insert(d, Sym::HeapDescriptor(n, heap_origin));
                             self.res.insert(idx, vec![Res::HeapLoad(soff)]);
+                            if self.compute_heap
+                                && self.has_bvh_test
+                                && n == 4
+                                && d <= 102
+                                && descriptor_address::heap_page(&insns[idx + 1..block_end], d)
+                            {
+                                use descriptor_address::Part;
+                                let origin =
+                                    descriptor_address::heap_origin(idx).ok_or("scene fetch index overflow")?;
+                                self.heap_scene_loads.insert(idx);
+                                sym.insert(d, Sym::Address(Part::Low(origin)));
+                                sym.insert(d + 1, Sym::Address(Part::Word1(origin)));
+                            }
                             continue;
                         }
                         // A sampler picked at run time from the directly indexed compute sampler
@@ -804,6 +818,18 @@ impl<'a> Emitter<'a> {
                 // buffer_gl0_inv / buffer_gl1_inv (MUBUF 0x71 / 0x72) have no resource operands.
                 Enc::Mubuf if ins.op == 0x71 || ins.op == 0x72 => {}
                 Enc::Mubuf => {
+                    // The address operands have been read. A buffer load replaces
+                    // its result even when it overlaps the VGPR address tuple.
+                    if ins.mnemonic.starts_with("buffer_load")
+                        && let Some(Opnd::Vgpr(v)) = ins.dst.first()
+                    {
+                        for word in 0..heap_offsets::result_words(ins) {
+                            let key = 2000 + u16::from(*v) + word;
+                            if matches!(sym.get(&key), Some(Sym::Address(_) | Sym::MaybeAddress(_))) {
+                                sym.remove(&key);
+                            }
+                        }
+                    }
                     let rs = ins.src.get(1).and_then(sg).ok_or("mubuf: bad srsrc")?;
                     // Never retain a provisional proof from another CFG visit.
                     self.raw_byte_index.remove(&ins.offset);

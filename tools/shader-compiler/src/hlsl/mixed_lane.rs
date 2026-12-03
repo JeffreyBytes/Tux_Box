@@ -95,27 +95,16 @@ pub(super) fn prepare(ex: &ShaderExtract, insns: &mut [Insn]) -> Result<bool, St
             return Err(format!("mixed lane Wave32 unsupported {m} encoding at {:#x}", op.offset));
         }
     }
-    // Only the storage `v_writelane_b32` fills is read through scalar storage. Other lane
-    // reads with a constant lane, such as a wave reduction's last, stay for the
-    // full-mask emitter. One with a scalar lane reads the host lane it names: the
-    // host wave is the guest's, every invocation runs each instruction, and the
-    // scalar is wave-uniform once whole-wave dispatch is proven.
+    // Keep constant reads of ordinary VGPRs intact for reduction matching.
+    // Register-selected reads and physical lane storage already have a known
+    // representation once whole-wave dispatch is proven.
     for op in insns.iter_mut() {
         match op.mnemonic.as_str() {
-            "v_readlane_b32" if matches!(op.src.as_slice(), [Opnd::Vgpr(v), Opnd::Sgpr(_), ..] if !written.contains(v)) =>
+            "v_readlane_b32"
+                if matches!(op.src.as_slice(), [Opnd::Vgpr(v), lane, ..]
+                if written.contains(v) || matches!(lane, Opnd::Sgpr(_))) =>
             {
-                let Opnd::Vgpr(dst) = op.dst[0] else { unreachable!() };
-                op.dst[0] = Opnd::Sgpr(dst);
-                op.enc = Enc::Sop1;
-                op.mnemonic = ray_resolve::READ_LANE.into();
-                op.src.truncate(2);
-            }
-            "v_readlane_b32" if matches!(op.src.first(), Some(Opnd::Vgpr(v)) if written.contains(v)) => {
-                let Opnd::Vgpr(dst) = op.dst[0] else { unreachable!() };
-                op.dst[0] = Opnd::Sgpr(dst);
-                op.enc = Enc::Sop1;
-                op.mnemonic = ray_resolve::READ_LANE.into();
-                op.src.truncate(2);
+                lower_read(op);
             }
             "v_writelane_b32" => {
                 op.mnemonic = WRITE_LANE.into();
@@ -125,4 +114,20 @@ pub(super) fn prepare(ex: &ShaderExtract, insns: &mut [Insn]) -> Result<bool, St
         }
     }
     Ok(true)
+}
+
+/// Lower native reads left after reduction matching. A matched reduction may
+/// retain the same mnemonic with a synthetic opcode and scalar destination.
+pub(super) fn lower_remaining_reads(insns: &mut [Insn]) {
+    for op in insns.iter_mut().filter(|op| op.enc == Enc::Vop3 && op.op == 0x360) {
+        lower_read(op);
+    }
+}
+
+fn lower_read(op: &mut Insn) {
+    let Opnd::Vgpr(dst) = op.dst[0] else { unreachable!("validated mixed Wave32 read") };
+    op.dst[0] = Opnd::Sgpr(dst);
+    op.enc = Enc::Sop1;
+    op.mnemonic = ray_resolve::READ_LANE.into();
+    op.src.truncate(2);
 }

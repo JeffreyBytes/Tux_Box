@@ -241,11 +241,30 @@ impl<'a> Emitter<'a> {
         self.raw_byte_index.clear();
         self.pointer_loads.clear();
         self.pointer_data.clear();
+        self.heap_scene_loads.clear();
         // Recording pass with the converged entry states.
         for (b, r) in ranges.iter().enumerate() {
             if let Some((mut sym, mut written)) = states[b].clone() {
                 self.res_block(&program, &mut sym, &mut written, r.clone(), track_heap_origin)
                     .map_err(|e| first_err.clone().unwrap_or(e))?;
+            }
+        }
+        if !self.heap_scene_loads.is_empty() {
+            let tested: BTreeSet<_> = self
+                .pointer_loads
+                .iter()
+                .filter_map(|(&i, &origin)| {
+                    let ins = &program[i];
+                    (ins.enc == Enc::Mimg && matches!(ins.op, 230 | 231)).then_some(origin)
+                })
+                .collect();
+            for &i in &self.heap_scene_loads {
+                if !descriptor_address::heap_origin(i).is_some_and(|id| tested.contains(&id)) {
+                    return Err(format!(
+                        "heap descriptor page at {:#x} does not reach a BVH node test",
+                        program[i].offset
+                    ));
+                }
             }
         }
         // An address the translation gives a zero base is only right as an address.
@@ -262,7 +281,7 @@ impl<'a> Emitter<'a> {
     pub(in crate::hlsl) fn pointer_buffer(&mut self, desc: u32) -> Result<Res, String> {
         // Addresses from different scenes met at a join: all scenes share the
         // console-format buffer, so the load reads it whichever it was.
-        if desc == descriptor_address::ANY {
+        if descriptor_address::shared_scene(desc) {
             return Ok(Res::Raw(descriptor_address::ANY, false));
         }
         if let Some(res) = self.pointer_views.get(&desc) {

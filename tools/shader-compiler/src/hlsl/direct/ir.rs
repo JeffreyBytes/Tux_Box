@@ -8,7 +8,7 @@
 //! replaced by that value. Instructions are numbered as they are created and
 //! renumbered when the function is flattened into the module.
 use std::collections::HashMap;
-use tuxbox_dxil::module::{Instruction, Module, Type, TypeId, Value};
+use tuxbox_dxil::module::{Instruction, Type, TypeId, Value};
 
 /// A register as the lowering names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -39,6 +39,8 @@ pub(super) enum Reg {
     Temp(u16),
     /// The descriptor a scalar register pair holds, by table slot (`tb_dsel{n}`).
     Dsel(u16),
+    /// Bitmap bit for an image descriptor loaded into this SGPR. Zero means unknown.
+    HeapWriteBit(u8),
 }
 
 struct Block {
@@ -67,6 +69,7 @@ pub(super) struct Body {
     /// The upper console lane's vector registers, in paired wave64.
     pub(super) vhtable: Option<Table>,
     pub(super) stable: Option<Table>,
+    pub(super) track_heap_writes: bool,
     insts: Vec<(Instruction, Option<TypeId>)>,
     defs: HashMap<(Reg, usize), Value>,
     /// Phis created in a block before it was sealed, to complete at sealing.
@@ -93,6 +96,7 @@ impl Body {
             vtable: None,
             vhtable: None,
             stable: None,
+            track_heap_writes: false,
             insts: Vec::new(),
             defs: HashMap::new(),
             incomplete: HashMap::new(),
@@ -185,7 +189,8 @@ impl Body {
             | Reg::Ballot(_)
             | Reg::Vote(_)
             | Reg::Temp(_)
-            | Reg::Dsel(_) => None,
+            | Reg::Dsel(_)
+            | Reg::HeapWriteBit(_) => None,
         }
     }
 
@@ -208,6 +213,12 @@ impl Body {
             let at = self.table_word(block, &table, table.index[slot]);
             self.push(block, Instruction::Store(at, value, 3), None);
             return;
+        }
+        if self.track_heap_writes
+            && let Reg::S(n) = reg
+        {
+            // Reusing the index register loses the guest slot it came from.
+            self.defs.insert((Reg::HeapWriteBit(n), block), self.zero);
         }
         self.defs.insert((reg, block), value);
     }
@@ -236,10 +247,10 @@ impl Body {
         } else {
             let phi = self.new_phi(block);
             // Break cycles: the phi is the register's value while its operands are read.
-            self.write(reg, block, Value::Result(phi));
+            self.defs.insert((reg, block), Value::Result(phi));
             self.complete_phi(reg, phi, block)
         };
-        self.write(reg, block, value);
+        self.defs.insert((reg, block), value);
         value
     }
 
@@ -638,11 +649,11 @@ fn relabel(inst: Instruction, place: &[u32]) -> Instruction {
 }
 
 /// Flatten `body` into `function` of `module`.
-pub(super) fn define(module: &mut Module, function: tuxbox_dxil::module::FunctionId, mut body: Body) {
+pub(super) fn define(dx: &mut super::dx::Dx, function: tuxbox_dxil::module::FunctionId, mut body: Body) {
     body.single_latches();
     let (blocks, precise) = body.flatten(
         |inst| match inst {
-            Instruction::Call(f, _) => module.is_pure(*f),
+            Instruction::Call(f, _) => dx.m.is_pure(*f),
             Instruction::Store(..)
             | Instruction::AtomicRmw(..)
             | Instruction::CmpXchg(..)
@@ -662,8 +673,9 @@ pub(super) fn define(module: &mut Module, function: tuxbox_dxil::module::Functio
             | Instruction::Load(..)
             | Instruction::GetElementPtr(..) => true,
         },
-        |ty| matches!(module.type_of(ty), Type::Half | Type::Float | Type::Double),
+        |ty| matches!(dx.m.type_of(ty), Type::Half | Type::Float | Type::Double),
     );
-    module.define(function, blocks);
-    module.set_precise(function, precise);
+    dx.record_heap_use(blocks.iter().flatten().map(|(ins, _)| ins));
+    dx.m.define(function, blocks);
+    dx.m.set_precise(function, precise);
 }

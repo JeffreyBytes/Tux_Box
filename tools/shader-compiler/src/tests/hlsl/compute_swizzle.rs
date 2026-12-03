@@ -182,7 +182,12 @@ fn loop_in_whole_console_waves_runs_two_lanes_per_thread() {
     // A 64-lane console wave branches once for all its lanes. The two-lane form
     // keeps that, so the exchange needs no barrier and the loop no vote.
     for threads in [64, 128] {
-        let translated = translate(&fixture::shader_loop_wave64(0x801b, threads)).unwrap();
+        let shader = fixture::shader_loop_wave64(0x801b, threads);
+        let translated = translate(&shader).unwrap();
+        assert_eq!(
+            crate::hlsl::translate_compute_dxil(&shader, true).unwrap().bytes,
+            *translated.direct.as_ref().unwrap()
+        );
         assert_eq!(translated.required_wave_size, Some(32));
         let hlsl = &translated.hlsl;
         assert!(hlsl.contains(&format!("[WaveSize(32)]\n[numthreads({}, 1, 1)]", threads / 2)), "{hlsl}");
@@ -197,4 +202,64 @@ fn loop_in_whole_console_waves_runs_two_lanes_per_thread() {
     ] {
         assert_eq!(translate(&shader).map(|t| t.hlsl).unwrap_err(), "compute swizzle inside a loop");
     }
+}
+
+#[test]
+fn standalone_swizzle_loop_requires_a_whole_wave_step() {
+    use crate::hlsl::translate_compute_dxil;
+
+    let shader = fixture::shader_loop_step(0x8039);
+    let expected = translate(&shader).unwrap().direct.unwrap();
+    for wave32_host in [false, true] {
+        assert_eq!(translate_compute_dxil(&shader, wave32_host).unwrap().bytes, expected);
+        let divergent = fixture::shader_loop_inner_branch(0x041f, true);
+        assert_eq!(
+            translate_compute_dxil(&divergent, wave32_host).err().as_deref(),
+            Some("compute swizzle inside a loop")
+        );
+    }
+}
+
+#[test]
+fn direct_swizzle_loop_step_for_the_gpu_check() {
+    use crate::hlsl::{DirectProbe, translate_compute_dxil, with_direct_probe};
+
+    let mut shader = fixture::shader_loop_step(0x8039);
+    // Seed each lane and its EXEC bit from the input record before the countdown.
+    let prefix = [
+        0x7e02_02ffu32,
+        0xfeed_0001, // v_mov_b32 v1, literal
+        0x7e06_02ff,
+        0xfeed_0003, // v_mov_b32 v3, literal
+        0x7daa_0680, // v_cmpx_ne_u32 0, v3
+    ];
+    shader.isa.splice(..0, prefix.iter().flat_map(|word| word.to_le_bytes()));
+    shader.isa_data = shader.isa.clone();
+    let probe = DirectProbe { inputs: vec![(1, prefix[1]), (3, prefix[3])], outputs: vec![1], stride: 3 };
+    let bytes = with_direct_probe(probe, || translate_compute_dxil(&shader, false)).unwrap().bytes;
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    println!("BEGIN_DIRECT\n{hex}\nEND_DIRECT");
+}
+
+#[test]
+fn paired_swizzle_loop_needs_group_uniform_arrival_at_a_group_barrier() {
+    let mut shader = fixture::shader_loop_wave64(0x801b, 128);
+    // Only the wave containing thread zero branches past the workgroup barrier.
+    let words = [
+        0xbe8a_047eu32, // s_mov_b64 s[10:11], exec
+        0xd8d4_801b,
+        0x0100_0000, // ds_swizzle_b32 v1, v0
+        0x7d84_0280, // v_cmp_eq_u32 vcc, 0, v1
+        0xbf87_0001, // s_cbranch_vccnz over the barrier
+        0xbf8a_0000, // s_barrier
+        0xbe8a_3a0a, // s_andn2_wrexec_b64 s[10:11], s[10:11]
+        0xbf89_fff9, // s_cbranch_execnz back to the exchange
+        0xbf81_0000, // s_endpgm
+    ];
+    shader.isa = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    shader.isa_data = shader.isa.clone();
+    assert_eq!(
+        crate::hlsl::translate_compute_dxil(&shader, false).err().as_deref(),
+        Some("direct: paired waves cannot prove workgroup barrier convergence")
+    );
 }

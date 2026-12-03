@@ -34,6 +34,9 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{LazyLock, Mutex, MutexGuard, Once};
 use windows::Win32::Graphics::Direct3D12::*;
 
+mod indexed;
+pub(crate) use indexed::{IndexedTable, ScenePlaces};
+
 /// Whether `TUXBOX_CONSOLE_STRUCTURES=1` asks for the title's structures and
 /// scenes to be written for the translated ray walks.
 pub(crate) fn enabled() -> bool {
@@ -615,6 +618,7 @@ impl Book {
 
 #[derive(Default)]
 struct Inner {
+    snapshot: Option<std::sync::Arc<ScenePlaces>>,
     space: Option<Space>,
     /// The buffer could not be made.
     closed: bool,
@@ -708,6 +712,7 @@ impl ConsoleHeap {
             .get(..64)
             .and_then(|header| <[u8; 64]>::try_from(header).ok())
             .and_then(|header| Some(Placed { offset: inner.write(device, bytes)?, header }));
+        inner.snapshot = None;
         inner.book.built_over(addresses, placed, bytes.len() as u64, extent, presents())
     }
 
@@ -748,6 +753,7 @@ impl ConsoleHeap {
             .get(..64)
             .and_then(|header| <[u8; 64]>::try_from(header).ok())
             .and_then(|header| Some(Placed { offset: inner.write(device, bytes)?, header }));
+        inner.snapshot = None;
         Some(inner.book.built_over(&[address], placed, bytes.len() as u64, extent, presents()))
     }
 
@@ -759,7 +765,9 @@ impl ConsoleHeap {
     /// Names a structure without placing bytes, for tests of what reads the names.
     #[cfg(test)]
     pub(crate) fn name(&self, addresses: &[u64], placed: Placed) {
-        self.lock().book.name(addresses, placed, 0, 0);
+        let mut inner = self.lock();
+        inner.snapshot = None;
+        inner.book.name(addresses, placed, 0, 0);
     }
 
     /// The structure the title knows at `address`, if one was placed.
@@ -770,7 +778,9 @@ impl ConsoleHeap {
     /// The title has built something else at `address`: what was named there
     /// is no longer its structure.
     pub(crate) fn forget(&self, address: u64) {
-        self.lock().book.forget(address, presents());
+        let mut inner = self.lock();
+        inner.snapshot = None;
+        inner.book.forget(address, presents());
     }
 
     /// Places a scene built at the title's `address` and returns its place.
@@ -786,6 +796,7 @@ impl ConsoleHeap {
         {
             return Some(scene.at);
         }
+        inner.snapshot = None;
         let at = if inner.book.holds(structures) { inner.write(device, bytes) } else { None };
         let Some(at) = at else {
             inner.book.drop_scene(address, presents());

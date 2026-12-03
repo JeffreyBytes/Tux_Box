@@ -198,44 +198,88 @@ impl<'a> Emitter<'a> {
         sym.retain(|&key, _| key < KEY || !clobbers(((key - KEY) & 0xff) as u8));
     }
 
-    /// Fill the size fields of a descriptor load from the texture it names.
-    pub(super) fn emit_texture_size(&mut self, idx: usize) -> Result<(), String> {
-        let Some(&(first, id)) = self.dsel_loads.get(&idx) else { return Ok(()) };
-        if !self.size_reads.contains(&id) {
-            return Ok(());
+    /// Resolve descriptor words after resource and stride inference, before either
+    /// backend walks the program. Keep refusals at their load sites so a skipped
+    /// instruction does not prevent translation.
+    pub(super) fn prepare_field_reads(&mut self) {
+        if self.size_reads.is_empty() && self.count_reads.is_empty() {
+            return;
         }
+        // Resolving a table binding can allocate an alias for a register space.
+        // Visit loads in instruction order so both writers get stable aliases.
+        for idx in 0..self.insns.len() {
+            let Some(&(first, id)) = self.dsel_loads.get(&idx) else { continue };
+            if self.size_reads.contains(&id) || self.count_reads.contains_key(&id) {
+                let reads = self.resolve_field_reads(idx, first, id);
+                self.field_reads.insert(idx, reads);
+            }
+        }
+    }
+
+    fn resolve_field_reads(&mut self, idx: usize, first: u16, id: u32) -> Result<FieldReads, String> {
+        let size = if self.size_reads.contains(&id) { Some(self.texture_size(idx, first, id)?) } else { None };
+        let count = match self.count_reads.get(&id) {
+            Some(&certain) => self.buffer_count(first, id, certain)?,
+            None => None,
+        };
+        Ok([size, count])
+    }
+
+    /// The low address words of a descriptor used as a pointer. Ordinary
+    /// views start at zero, while a scene starts at its offset in the scene heap.
+    pub(super) fn pointer_base(&self, idx: usize) -> Option<(u16, Option<u32>)> {
+        let &(first, id) = self.dsel_loads.get(&idx)?;
+        if !self.pointer_loads.values().any(|&d| d == id) {
+            return None;
+        }
+        let scene = match self.pointer_views.get(&id) {
+            Some(&Res::Raw(slot, false)) if slot & bvh_node::SCENE != 0 => Some(slot & !bvh_node::SCENE),
+            _ => None,
+        };
+        Some((first, scene))
+    }
+
+    fn texture_size(&mut self, idx: usize, first: u16, id: u32) -> Result<FieldRead, String> {
         let (table, offset) = ((id >> 24) as u8, id & 0x00ff_ffff);
         if self.insns[idx].op != 3 {
             return Err("texture size read from a descriptor that is not eight words".into());
         }
         let (kind, slot) = self.table_binding(table, offset, 32)?;
-        // Dimension codes as the image instructions record them.
-        let (texture, outputs) = match kind {
-            Some(0) => (
-                format!("tex{slot}"),
-                match self.tex.get(&slot) {
-                    Some(1 | 3) => "0u, w, h, n",
-                    Some(5) => "0u, w, h, e, n",
-                    Some(2) => "0u, w, h, d, n",
-                    _ => return Err("texture size read from a descriptor no supported image instruction uses".into()),
-                },
-            ),
-            Some(1) => (
-                format!("uav{slot}"),
-                match self.uav.get(&slot) {
-                    Some(1) => "w, h",
-                    Some(5) => "w, h, e",
-                    Some(2) => "w, h, d",
-                    _ => return Err("texture size read from a descriptor no supported image instruction uses".into()),
-                },
-            ),
+        let uav = match kind {
+            Some(0) => false,
+            Some(1) => true,
             _ => return Err("texture size read from a descriptor that is not a texture".into()),
+        };
+        let dim = if uav { self.uav.get(&slot) } else { self.tex.get(&slot) };
+        let Some(&dim) = dim.filter(|&&dim| matches!(dim, 1 | 2 | 5) || (!uav && dim == 3)) else {
+            return Err("texture size read from a descriptor no supported image instruction uses".into());
         };
         let first =
             u8::try_from(first).ok().filter(|&n| n < 102).ok_or("descriptor words outside the scalar registers")?;
-        let uav = kind == Some(1);
-        let dim = if uav { self.uav.get(&slot) } else { self.tex.get(&slot) }.copied().unwrap_or(u32::MAX);
-        self.field_reads.entry(idx).or_default().push(FieldRead::TextureSize { first, uav, slot, dim });
+        Ok(FieldRead::TextureSize { first, uav, slot, dim })
+    }
+
+    pub(super) fn emit_field_read(&mut self, idx: usize) -> Result<(), String> {
+        let Some(reads) = self.field_reads.get(&idx).cloned() else { return Ok(()) };
+        for read in reads?.into_iter().flatten() {
+            match read {
+                FieldRead::TextureSize { first, uav, slot, dim } => self.emit_texture_size(first, uav, slot, dim)?,
+                FieldRead::BufferCount { first, uav, slot, kind } => self.emit_buffer_count(first, uav, slot, kind)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_texture_size(&mut self, first: u8, uav: bool, slot: u32, dim: u32) -> Result<(), String> {
+        let texture = format!("{}{slot}", if uav { "uav" } else { "tex" });
+        let outputs = match (uav, dim) {
+            (true, 2) => "w, h, d",
+            (true, 5) => "w, h, e",
+            (true, _) => "w, h",
+            (false, 2) => "0u, w, h, d, n",
+            (false, 5) => "0u, w, h, e, n",
+            (false, _) => "0u, w, h, n",
+        };
         let t = self.tmp;
         self.tmp += 1;
         let names: Vec<String> = outputs
@@ -298,10 +342,7 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// Fill the record count of a buffer descriptor load.
-    pub(super) fn emit_buffer_count(&mut self, idx: usize) -> Result<(), String> {
-        let Some(&(first, id)) = self.dsel_loads.get(&idx) else { return Ok(()) };
-        let Some(&certain) = self.count_reads.get(&id) else { return Ok(()) };
+    fn buffer_count(&mut self, first: u16, id: u32, certain: bool) -> Result<Option<FieldRead>, String> {
         let (table, offset) = ((id >> 24) as u8, id & 0x00ff_ffff);
         let query = self.table_binding(table, offset, 32).ok().and_then(|(kind, slot)| {
             let is_uav = match kind? {
@@ -348,32 +389,40 @@ impl<'a> Emitter<'a> {
                 }
             }
             let declared = [self.tbuf.contains(&key), self.raw.contains(&key), self.sbuf.contains_key(&key)];
-            let name = |srv: &str, uav: &str| format!("{}{slot}", if is_uav { uav } else { srv });
             match (ty, declared) {
-                (0, [true, false, false]) => Some((name("stb", "utb"), false, (is_uav, slot, 0))),
-                (1, [false, true, false]) => Some((name("raw_sbuf", "raw_ubuf"), false, (is_uav, slot, 1))),
+                (0, [true, false, false]) | (1, [false, true, false]) => Some((is_uav, slot, ty)),
                 // A host can count records by the element the shader declares, so
                 // that element must have the stride the program's records give.
-                (2, [false, false, true]) if self.reflected_strides.contains(&key) => {
-                    Some((name("sbuf", "ubuf"), true, (is_uav, slot, 2)))
-                }
+                (2, [false, false, true]) if self.reflected_strides.contains(&key) => Some((is_uav, slot, ty)),
                 _ => None,
             }
         });
-        let Some((buffer, stride, (uav, slot, kind))) = query else {
+        let Some((uav, slot, kind)) = query else {
             // A read the dataflow is sure of has no number to use.
             return if certain {
                 Err("buffer record count read from a descriptor with no one host buffer".into())
             } else {
-                Ok(())
+                Ok(None)
             };
         };
         let first =
             u8::try_from(first).ok().filter(|&n| n < 102).ok_or("descriptor words outside the scalar registers")?;
-        self.field_reads.entry(idx).or_default().push(FieldRead::BufferCount { first, uav, slot, kind });
+        Ok(Some(FieldRead::BufferCount { first, uav, slot, kind }))
+    }
+
+    fn emit_buffer_count(&mut self, first: u8, uav: bool, slot: u32, kind: u32) -> Result<(), String> {
+        let prefix = match (kind, uav) {
+            (0, false) => "stb",
+            (0, true) => "utb",
+            (1, false) => "raw_sbuf",
+            (1, true) => "raw_ubuf",
+            (_, false) => "sbuf",
+            (_, true) => "ubuf",
+        };
+        let buffer = format!("{prefix}{slot}");
         let t = self.tmp;
         self.tmp += 1;
-        if stride {
+        if kind == 2 {
             self.line(&format!("uint n{t}, st{t}; {buffer}.GetDimensions(n{t}, st{t});"));
         } else {
             self.line(&format!("uint n{t}; {buffer}.GetDimensions(n{t});"));

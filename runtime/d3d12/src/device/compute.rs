@@ -84,6 +84,74 @@ unsafe extern "system" fn scratch_info(
     E_NOTIMPL
 }
 
+/// Translate with the same descriptor layout that will be bound at dispatch.
+pub(super) fn reflected_translation(
+    device: &ID3D12Device,
+    bytes: &[u8],
+    node_mask: u32,
+    table: &mut std::sync::Arc<ComputeTable>,
+) -> Option<super::shader_cache::ComputeTranslation> {
+    use super::compute_table::{Program, TableLayout};
+    let root = table.layout.payload();
+    if let Some(code) = super::shader_cache::compute_with_root(bytes, root) {
+        return Some(code);
+    }
+    // Without the index map a root-independent translation can still fit.
+    if table.index_map.is_none()
+        && let Some(code) = super::shader_cache::prepared_compute(bytes)
+    {
+        return Some(code);
+    }
+    if !super::shader_cache::refused_for_heap_strides(bytes, root) {
+        return None;
+    }
+    let TableLayout::Reflected(strided) =
+        super::compute_table::reflected_with_strides(device, &table.original, Program::Compute(bytes), node_mask)
+            .ok()?
+    else {
+        return None;
+    };
+    let code = super::shader_cache::compute_with_root(bytes, strided.layout.payload())?;
+    *table = strided;
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    crate::diagnostics::log_once(&FIRST, || "translated a compute shader with the heap stride table".to_string());
+    Some(code)
+}
+
+fn report_reflected_table(table: &ComputeTable) {
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    crate::diagnostics::log_once(&FIRST, || {
+        format!(
+            "created compute pipeline with {} reflected FSSM descriptor slots",
+            table.lengths.iter().map(|&v| u64::from(v)).sum::<u64>()
+        )
+    });
+}
+
+/// Choose the table and optional replacement bytecode for a compute-only stream.
+pub(super) fn stream_table(
+    device: &ID3D12Device,
+    root: &RootSource,
+    native: &ID3D12RootSignature,
+    code: &[u8],
+    prepared: bool,
+    node_mask: u32,
+) -> windows::core::Result<Option<(std::sync::Arc<ComputeTable>, Option<Vec<u8>>)>> {
+    use super::compute_table::{Program, TableLayout, reflected};
+    match reflected(device, root, Program::Compute(code), node_mask)? {
+        TableLayout::Original(table) if prepared => {
+            let table = table.with_root(native.clone(), root);
+            report_reflected_table(&table);
+            Ok(Some((table, None)))
+        }
+        TableLayout::Reflected(mut table) => {
+            let translated = reflected_translation(device, code, node_mask, &mut table);
+            Ok(translated.map(|t| (table, Some(t.code))))
+        }
+        TableLayout::Unsupported | TableLayout::Original(_) => Ok(None),
+    }
+}
+
 // A null root signature is valid for a shader with an embedded signature.
 // The caller keeps every non-null guest object alive for the returned borrow.
 /// # Safety
@@ -366,36 +434,8 @@ unsafe fn create_pipeline_x_inner(
     let mut sampler_layout = None;
     let (translation, reflected) = match layout {
         Some(TableLayout::Reflected(table)) => {
-            // Embedded RTS0 cannot be replaced. The translator reads that original
-            // root and fills only the slots the appended signature adds.
             let mut table = table;
-            // The paged bindless root adds tb_heap_map. A translation that
-            // was prepared without that root can use unmapped guest indices.
-            let mut code = super::shader_cache::compute_with_root(bytes, table.layout.payload()).or_else(|| {
-                if table.index_map.is_some() { None } else { super::shader_cache::prepared_compute(bytes) }
-            });
-            // A heap-indexed IDXEN access needs each slot's buffer stride: retry
-            // on the same root with the arena's stride table appended.
-            if code.is_none()
-                && super::shader_cache::refused_for_heap_strides(bytes, table.layout.payload())
-                && let Some(root) = root
-                && let Ok(TableLayout::Reflected(strided)) = super::compute_table::reflected_with_strides(
-                    &this.native,
-                    &root.state,
-                    Program::Compute(bytes),
-                    desc.NodeMask,
-                )
-            {
-                code = super::shader_cache::compute_with_root(bytes, strided.layout.payload());
-                if code.is_some() {
-                    static FIRST: std::sync::Once = std::sync::Once::new();
-                    crate::diagnostics::log_once(&FIRST, || {
-                        "translated a compute shader with the heap stride table".to_string()
-                    });
-                    table = strided;
-                }
-            }
-            let Some(code) = code else {
+            let Some(code) = reflected_translation(&this.native, bytes, desc.NodeMask, &mut table) else {
                 super::compute_table::capture_stage_root(bytes, &table.original);
                 crate::diagnostics::compute_failure(bytes, E_NOTIMPL.0);
                 // SAFETY: `out` was checked by `check_output` above (the proxy contract), as `null_compute`
@@ -520,7 +560,7 @@ unsafe fn create_pipeline_x_inner(
             bytes,
             &translated.code,
             root.map(|p| &p.state),
-            reflected.as_ref().map(|t| &t.layout),
+            reflected.as_ref().map(|t| &t.layout).or(sampler_layout.as_ref()),
             desc.NodeMask,
         ) {
             Ok(root) => root,
@@ -529,6 +569,9 @@ unsafe fn create_pipeline_x_inner(
     } else {
         None
     };
+    if scene_root.is_some() {
+        sampler_root = None;
+    }
     // A split dispatch runs the program on its pipeline root with the group
     // base appended. A ray-query program's scene root is not extended.
     let mut group_base = translation.as_ref().filter(|_| scene_root.is_none()).map(|_| {
@@ -698,13 +741,7 @@ unsafe fn create_pipeline_x_inner(
             return status;
         }
     } else if let Some(table) = &reflected {
-        static FIRST: std::sync::Once = std::sync::Once::new();
-        crate::diagnostics::log_once(&FIRST, || {
-            format!(
-                "created compute pipeline with {} reflected FSSM descriptor slots",
-                table.lengths.iter().map(|&v| u64::from(v)).sum::<u64>()
-            )
-        });
+        report_reflected_table(table);
     }
     // SAFETY: `PIPELINE` is the table for pipeline proxies with this state, and `out` was checked above (the
     // proxy contract).

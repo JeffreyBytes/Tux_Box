@@ -120,6 +120,20 @@ STRAIGHT_BODIES = {
 }
 
 
+# Sum v1 (low) and v14 (high) across the lanes in EXEC into s[2:3].
+WAVE_SUM_U64 = [
+    "s_or_saveexec_b32 s11, -1", "v_mov_b32_e32 v2, 0", "v_mov_b32_e32 v3, 0",
+    "v_cndmask_b32_e64 v2, v2, v1, s11", "v_cndmask_b32_e64 v3, v3, v14, s11",
+    *(line for move in ("dpp8:[1,0,3,2,5,4,7,6]", "dpp8:[2,2,0,0,6,6,4,4]", "dpp8:[4,4,4,4,0,0,0,0]",
+                        "row_mirror bound_ctrl:1")
+      for line in (f"v_mov_b32 v4, v2 {move}", f"v_mov_b32 v5, v3 {move}",
+                   "v_add_co_u32 v2, vcc_lo, v4, v2", "v_add_co_ci_u32_e32 v3, vcc_lo, v5, v3, vcc_lo")),
+    "v_permlanex16_b32 v4, v2, 0, 0", "v_permlanex16_b32 v5, v3, 0, 0",
+    "v_add_co_u32 v2, vcc_lo, v4, v2", "v_add_co_ci_u32_e32 v3, vcc_lo, v5, v3, vcc_lo",
+    "v_readlane_b32 s2, v2, 0", "v_readlane_b32 s3, v3, 0", "s_mov_b32 exec_lo, s11",
+]
+
+
 # Loops that lanes leave at different times, around a lane read. Each is a
 # whole program body and needs no reduction after it.
 LANE_READ_BODIES = {
@@ -132,15 +146,7 @@ LANE_READ_BODIES = {
         "s_and_saveexec_b32 s8, vcc_lo", branch("s_cbranch_execz", "tail"),
         "v_readfirstlane_b32 s9, v11", "v_cmp_eq_u32_e64 s1, s9, v11", "s_and_saveexec_b32 s10, s1",
         branch("s_cbranch_execz", "other"), "v_mov_b32_e32 v1, v0", "v_mov_b32_e32 v14, 0",
-        "s_or_saveexec_b32 s11, -1", "v_mov_b32_e32 v2, 0", "v_mov_b32_e32 v3, 0",
-        "v_cndmask_b32_e64 v2, v2, v1, s11", "v_cndmask_b32_e64 v3, v3, v14, s11",
-        *(line for move in ("dpp8:[1,0,3,2,5,4,7,6]", "dpp8:[2,2,0,0,6,6,4,4]", "dpp8:[4,4,4,4,0,0,0,0]",
-                            "row_mirror bound_ctrl:1")
-          for line in (f"v_mov_b32 v4, v2 {move}", f"v_mov_b32 v5, v3 {move}",
-                       "v_add_co_u32 v2, vcc_lo, v4, v2", "v_add_co_ci_u32_e32 v3, vcc_lo, v5, v3, vcc_lo")),
-        "v_permlanex16_b32 v4, v2, 0, 0", "v_permlanex16_b32 v5, v3, 0, 0",
-        "v_add_co_u32 v2, vcc_lo, v4, v2", "v_add_co_ci_u32_e32 v3, vcc_lo, v5, v3, vcc_lo",
-        "v_readlane_b32 s2, v2, 0", "v_readlane_b32 s3, v3, 0", "s_mov_b32 exec_lo, s11",
+        *WAVE_SUM_U64,
         "v_mbcnt_lo_u32_b32 v15, -1, 0", "s_ff1_i32_b32 s11, exec_lo", "v_cmpx_eq_i32_e32 s11, v15",
         branch("s_cbranch_execz", "other"), "v_lshl_add_u32 v10, s3, 16, s2", label("other"),
         "s_mov_b32 exec_lo, s10", "v_cndmask_b32_e64 v13, 0, 1, s1", "v_xor_b32_e32 v13, 1, v13",

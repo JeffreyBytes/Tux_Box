@@ -33,13 +33,18 @@ WORDS = 384
 FIRST_WORD = 96  # the output view starts 384 bytes into the buffer
 
 parser = argparse.ArgumentParser(description=__doc__)
-for name in ("hlsl", "provider", "proton", "prefix", "compiler-dir", "work", "output"):
+inputs = parser.add_mutually_exclusive_group(required=True)
+inputs.add_argument("--hlsl", type=Path)
+inputs.add_argument("--direct", type=Path, help="Standalone DXIL in hex from the direct GPU fixture")
+parser.add_argument("--dxv", type=Path)
+for name in ("provider", "proton", "prefix", "compiler-dir", "work", "output"):
     parser.add_argument("--" + name, type=Path, required=True)
 parser.add_argument("--adapter", required=True)
 args = parser.parse_args()
 w = args.work.resolve()
 w.mkdir(parents=True, exist_ok=True)
-dxc = Path(find_dxc(None)).resolve()
+dxc = Path(find_dxc(None)).resolve() if args.hlsl else None
+dxv = args.dxv or (dxc.with_name("dxv") if dxc else "dxv")
 
 
 def replace(text, old, new):
@@ -47,10 +52,13 @@ def replace(text, old, new):
     return text.replace(old, new)
 
 
-sections = args.hlsl.read_text().split("//// ")[1:]
+sections = (args.hlsl or args.direct).read_text().split("//// ")[1:]
 programs = {}
 for section in sections:
     kind, source = section.split("\n", 1)
+    if args.direct:
+        programs[kind] = bytes.fromhex(source)
+        continue
     assert "s10 = n0;" in source, f"the {kind} translation does not fill the record count"
     source = replace(source, "[numthreads(32, 1, 1)]", "RWByteAddressBuffer output : register(u0);\n[numthreads(32, 1, 1)]")
     # s10 is word 2 of the descriptor, read by the add that follows.
@@ -116,10 +124,15 @@ with TemporaryDirectory(dir=w) as td:
                                      .replace('"../compute_buffers.h"', '"' + str(p / "tools/reference/compute_buffers.h") + '"'))
     blobs = {}
     for kind, source in programs.items():
-        (trial / f"{kind}.hlsl").write_text(source)
         blobs[kind] = trial / f"{kind}.cso"
+        if args.direct:
+            unsigned = trial / f"{kind}.dxil"
+            unsigned.write_bytes(source)
+            subprocess.run([str(dxv), str(unsigned), "-o", str(blobs[kind])], check=True, timeout=30)
+            continue
+        (trial / f"{kind}.hlsl").write_text(source)
         subprocess.run([str(dxc), "-T", "cs_6_0", "-E", "main", "-Fo", str(blobs[kind]), str(trial / f"{kind}.hlsl")], check=True, timeout=30)
-        subprocess.run([str(dxc.with_name("dxv")), str(blobs[kind])], check=True, timeout=30)
+        subprocess.run([str(dxv), str(blobs[kind])], check=True, timeout=30)
     expected = {}
     for kind, (record_bytes, counts) in KINDS.items():
         for case, count in enumerate(counts):

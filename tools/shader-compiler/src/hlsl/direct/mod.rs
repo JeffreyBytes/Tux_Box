@@ -66,7 +66,7 @@ pub(in crate::hlsl) fn lower(em: &Emitter) -> Result<Vec<u8>, String> {
         // interleaved loops. Prepare again with the whole-wave proof.
         return Err(super::lockstep::DISPATCHED_VOTE.into());
     }
-    lower_with(em, false)
+    lower_with(em)
 }
 
 /// The compact container for an empty compute dispatch.
@@ -79,7 +79,7 @@ pub(in crate::hlsl) fn empty(threads: [u32; 3]) -> Vec<u8> {
     let mut body = Body::new(1, dx.t.i32, zero);
     body.seal(0);
     body.push(0, Instruction::Return(None), None);
-    ir::define(&mut dx.m, main, body);
+    ir::define(&mut dx, main, body);
     dx.finish(main, threads, None)
 }
 
@@ -93,7 +93,7 @@ const DISPATCHED_WAVES: &str = "direct: irreducible control flow with wave opera
 /// The lowering; for a program whose loops have several entries the same
 /// lowering through one dispatch loop, or, where lanes must stay together,
 /// walked as the HLSL's skip flags walk it (`walk`).
-fn lower_with(em: &Emitter, emitted: bool) -> Result<Vec<u8>, String> {
+fn lower_with(em: &Emitter) -> Result<Vec<u8>, String> {
     let waits = super::lds_order::WaitBarriers::analyze(em, || super::mesh::loops(&em.insns));
     let needs_walk = waits.needs_walk(&em.insns);
     let mut sites = waits.exchange;
@@ -115,7 +115,6 @@ fn lower_with(em: &Emitter, emitted: bool) -> Result<Vec<u8>, String> {
                 || em.indexed_lane
                 || (!em.whole_wave_dispatch && em.insns.iter().any(crate::hlsl::rewrite::is_quad_exchange)));
         let mut lowering = Lowering::new(em, passes, dispatch, walked, &sites)?;
-        lowering.emitted = emitted;
         if dispatch {
             lowering.dispatch = Some(lowering.body.add_block());
         }
@@ -138,23 +137,24 @@ fn lower_with(em: &Emitter, emitted: bool) -> Result<Vec<u8>, String> {
     }
 }
 
-// Analysis that currently completes while the source emitter walks the program.
-// The dual-output path can retry these specific refusals after that walk.
-const DESCRIPTOR_WORDS: &str = "direct: descriptor word loads need binding-field analysis";
-
-/// Lower again after the HLSL is emitted, when only the emission's decisions
-/// were missing (descriptor fields).
-pub(in crate::hlsl) fn after_emission(em: &Emitter, direct: &mut Result<Vec<u8>, String>) {
-    if direct.as_ref().is_err_and(|reason| reason == DESCRIPTOR_WORDS) {
-        *direct = gate(em).and_then(|()| lower_with(em, true));
-    }
-}
-
 /// The modes the lowering does not reproduce yet: each changes the prologue or
 /// the meaning of instructions in the HLSL.
 fn gate(em: &Emitter) -> Result<(), String> {
     if em.ex.stage != Stage::Compute || !em.is_cs {
         return Err("direct: only compute programs are lowered".into());
+    }
+    if em.paired
+        && super::compute_group(em.ex).into_iter().product::<u32>() > 64
+        && em.insns.iter().any(|ins| ins.mnemonic == "s_barrier")
+        && !super::paired_wave64::barriers_on_straight_path(&em.insns)
+    {
+        return Err("direct: paired waves cannot prove workgroup barrier convergence".into());
+    }
+    // A loop that walks the host lanes must derive the guest thread numbers
+    // solely from those lanes. A group-lane lookup would use host thread IDs.
+    if super::lockstep::lane_sweep() && (em.required_wave_size != Some(32) || em.resolve_wave32 || em.uses_group_lane())
+    {
+        return Err("direct: lane sweep has another source of thread numbers".into());
     }
     let modes = [
         (em.packed.is_some(), "packed root"),
@@ -222,8 +222,6 @@ struct Lowering<'e, 'a> {
     pair: Option<Value>,
     /// Lowering one lane's copy of a paired instruction.
     lane_copy: bool,
-    /// Lowering after the HLSL's emission, whose decisions are known.
-    emitted: bool,
     /// For a program whose loops have several entries, the block every jump
     /// between program blocks goes through, choosing the next by `Reg::Pc`,
     /// as the HLSL's block dispatcher does.
@@ -259,14 +257,19 @@ impl<'e, 'a> Lowering<'e, 'a> {
         let derivatives = sample_loops.values().any(|&in_loop| !in_loop);
         if derivatives {
             em.check_compute_derivatives()?;
-            if !em.paired {
+            if em.paired {
+                super::paired_wave64::check_derivative_group(super::compute_group(em.ex))?;
+            } else {
                 em.check_derivative_wave_layout()?;
             }
         }
         let exit = block_of[insns.len()];
         let mut dx = Dx::new();
         let zero = dx.i32(0);
-        let body = Body::new(exit + 1, dx.t.i32, zero);
+        let mut body = Body::new(exit + 1, dx.t.i32, zero);
+        // An indirect scalar write may alias any descriptor. Use the unknown
+        // write bit when the index registers live in an addressable table.
+        body.track_heap_writes = em.heap_writes && !em.sreg_array;
         let mut expected = vec![0; exit + 1];
         expected[block_of[0]] += 1;
         for i in 0..insns.len() {
@@ -303,7 +306,6 @@ impl<'e, 'a> Lowering<'e, 'a> {
             half: 0,
             pair: None,
             lane_copy: false,
-            emitted: false,
             lds_wait_barriers,
             sample_loops,
             derivatives,
@@ -383,7 +385,7 @@ impl<'e, 'a> Lowering<'e, 'a> {
             return Err(IRREDUCIBLE.into());
         }
         let threads = if self.em.paired { self.paired_threads() } else { super::compute_group(self.em.ex) };
-        ir::define(&mut self.dx.m, main, self.body);
+        ir::define(&mut self.dx, main, self.body);
         // The wave width a lane read needs, as the HLSL's `[WaveSize]`.
         let wave = self.em.required_wave_size.filter(|_| !self.em.portable_wave64);
         Ok(self.dx.finish(main, threads, wave))
@@ -516,20 +518,21 @@ impl<'e, 'a> Lowering<'e, 'a> {
     /// Under a lane sweep the thread number is the host's lane number
     /// (`lockstep::host_lane_number`): x fastest through the group's rows.
     fn host_lane_numbers(&mut self) -> Result<(), String> {
-        let [x, y, _] = crate::hlsl::compute_group(self.em.ex);
-        if self.derivatives && [x, y] != [32, 1] {
+        let [x, y, z] = crate::hlsl::compute_group(self.em.ex);
+        if self.derivatives && [x, y, z] != [32, 1, 1] {
             return Err("direct: lane sweep: derivatives in a group with rows".into());
         }
         let lane = self.lane_index(0);
-        if [x, y] == [32, 1] {
-            self.body.set_initial(Reg::V(0), lane);
+        let flat = if x * y * z > 32 { self.multiwave_thread_index(lane)? } else { lane };
+        if y == 1 && z == 1 {
+            self.body.set_initial(Reg::V(0), flat);
             return Ok(());
         }
         let (kx, ky, kxy) = (self.dx.i32(x), self.dx.i32(y), self.dx.i32(x * y));
-        let v0 = self.bin(0, BinOp::URem, lane, kx);
-        let row = self.bin(0, BinOp::UDiv, lane, kx);
+        let v0 = self.bin(0, BinOp::URem, flat, kx);
+        let row = self.bin(0, BinOp::UDiv, flat, kx);
         let v1 = self.bin(0, BinOp::URem, row, ky);
-        let v2 = self.bin(0, BinOp::UDiv, lane, kxy);
+        let v2 = self.bin(0, BinOp::UDiv, flat, kxy);
         for (k, v) in [v0, v1, v2].into_iter().enumerate() {
             self.body.set_initial(Reg::V(u8::try_from(k).expect("three")), v);
         }
@@ -1039,7 +1042,7 @@ impl<'e, 'a> Lowering<'e, 'a> {
             let next = self.bin(block, BinOp::Add, guard, one);
             let counted = self.select(block, taken, next, guard);
             self.body.write(reg, block, counted);
-            let cap = self.dx.i32(crate::loop_guard::cap(crate::Stage::Compute));
+            let cap = self.dx.i32(flow::iteration_limit(self.em));
             let within = self.compare(block, Predicate::Ult, next, cap);
             self.both(block, taken, within)
         } else {
@@ -1127,11 +1130,7 @@ impl<'e, 'a> Lowering<'e, 'a> {
         // A descriptor the program reads fields of (its size or element count), or
         // loads through as a scene, has its words written (`emit_texture_size`,
         // `emit_buffer_count`, the scene base).
-        let fields = em.dsel_loads.get(&i).is_some_and(|&(_, id)| {
-            em.size_reads.contains(&id)
-                || em.count_reads.contains_key(&id)
-                || em.pointer_loads.values().any(|d| *d == id)
-        });
+        let fields = em.field_reads.contains_key(&i) || em.pointer_base(i).is_some();
         if ins.op <= 4 && !special && !chosen && !fields && !em.pointer_loads.contains_key(&i) {
             return Ok(block);
         }
@@ -1170,10 +1169,6 @@ impl<'e, 'a> Lowering<'e, 'a> {
             }
         }
         if ins.op <= 4 && fields && !em.pointer_loads.contains_key(&i) {
-            // The HLSL decides at emission which words it fills and from what.
-            if !self.emitted {
-                return Err(DESCRIPTOR_WORDS.into());
-            }
             return self.field_reads(i, block);
         }
         if (8..=12).contains(&ins.op) {

@@ -97,6 +97,26 @@ pub(crate) struct Refresh {
 }
 
 impl Arena {
+    /// Visit each published guest slot at the CPU view that holds its current descriptor.
+    pub(crate) fn visit_published(&self, mut visit: impl FnMut(u32, D3D12_CPU_DESCRIPTOR_HANDLE)) {
+        let tables = self.tables();
+        if let Some(resident) = &tables.direct.resident {
+            let start = self.native.as_ref().expect("a live descriptor arena").visible_cpu_start;
+            for &slot in &resident.mapped {
+                let ptr = start + resident.slots[slot as usize] as usize * self.stride;
+                visit(slot, D3D12_CPU_DESCRIPTOR_HANDLE { ptr });
+            }
+        } else {
+            for (&first, &end) in &tables.direct.written {
+                for slot in first..end {
+                    if let Some(view) = self.view(self.base() + slot as usize * self.guest_stride()) {
+                        visit(slot, view);
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn check_index_capacity(&self) -> Result<()> {
         if self.tables().direct.exhausted {
             return Err(E_OUTOFMEMORY.into());

@@ -7,6 +7,7 @@ in every active lane and the branch is a whole-wave vote. The exchange writes
 back to its own source, so the result shows how many times it ran: twice, at
 the counts 4 and 2. Inactive lanes keep their seed; an active lane whose
 partner is inactive reads zero. Every output word is compared with a CPU model.
+With --direct, the same masks and values also run through standalone DXIL.
 No game data is required.
 
 Usage (same arguments as tools/check_compute_swizzle.py):
@@ -86,17 +87,22 @@ def passes(offset, active, values, counts):
     return current
 
 
-def seed_and_expected(offset, mask, values):
+def seed_and_expected(offset, mask, values, direct=False):
     seed = [0x76540000 + i for i in range(384)]
     active = [(mask >> lane) & 1 for lane in range(LANES)]
-    seed[VIEW:VIEW + LANES] = [v | (a << 31) for v, a in zip(values, active)]
+    if direct:
+        for lane, (value, enabled) in enumerate(zip(values, active)):
+            at = VIEW + 3 * lane
+            seed[at:at + 2] = [value, enabled]
+    else:
+        seed[VIEW:VIEW + LANES] = [v | (a << 31) for v, a in zip(values, active)]
     expected = seed.copy()
     current = passes(offset, active, values, (4, 3, 2, 1))
     if mask == (1 << LANES) - 1:
         # The check could not tell a loop that never steps over the exchange.
         assert current != passes(offset, active, values, (4, 2, 4, 2)), "insensitive model"
     for lane in range(LANES):
-        expected[VIEW + LANES + lane] = current[lane]
+        expected[VIEW + (3 * lane + 2 if direct else LANES + lane)] = current[lane]
     return struct.pack("<384I", *seed), struct.pack("<384I", *expected)
 
 
@@ -104,6 +110,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("emitter", "provider", "proton", "prefix", "compiler-dir", "work", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--direct", type=Path, help="standalone DXIL emitted by the compiler test")
+    parser.add_argument("--dxv", type=Path)
     parser.add_argument("--adapter", required=True)
     args = parser.parse_args()
     work = args.work.resolve()
@@ -121,13 +129,23 @@ def main():
         subprocess.run([dxc, "-T", "cs_6_6", "-E", "main", "-Fo", blob, source], check=True, timeout=30)
         subprocess.run([dxc.with_name("dxv"), blob], check=True, timeout=30)
         shaders[f"{OFFSET:#06x}"] = dict(hlsl_sha256=digest(source), dxil_sha256=digest(blob))
+        variants = [("hlsl", blob, "uint")]
+        if args.direct:
+            direct_blob = trial / "swizzle_loop_step_direct.cso"
+            direct_blob.write_bytes(bytes.fromhex(args.direct.read_text()))
+            subprocess.run([args.dxv or dxc.with_name("dxv"), direct_blob], check=True, timeout=30)
+            shaders["direct"] = dict(dxil_sha256=digest(direct_blob))
+            variants.append(("direct", direct_blob, "raw"))
+        entries = []
         for case, mask in masks():
-            name = f"swizzle_loop_step_{case}"
             values = [rng.getrandbits(31) for _ in range(LANES)]
-            seed, expected[name] = seed_and_expected(OFFSET, mask, values)
-            (trial / f"{name}.seed").write_bytes(seed)
-            (trial / f"{name}.cso").hardlink_to(blob)
-        (trial / "cases.txt").write_text("".join(f"{name} 0 uint 1\n" for name in expected))
+            for mode, program, view in variants:
+                name = f"swizzle_loop_step_{case}" + ("_direct" if mode == "direct" else "")
+                seed, expected[name] = seed_and_expected(OFFSET, mask, values, direct=(mode == "direct"))
+                (trial / f"{name}.seed").write_bytes(seed)
+                (trial / f"{name}.cso").hardlink_to(program)
+                entries.append(f"{name} 0 {view} 1\n")
+        (trial / "cases.txt").write_text("".join(entries))
         exe, status, fields = run_gpu_guest(
             ROOT / "tools/reference/independent-shaders/compute.cpp", "compute-swizzle-loop-step.exe",
             trial, work, args.proton.resolve(), args.prefix, args.provider, args.compiler_dir,
@@ -145,7 +163,8 @@ def main():
             offset=f"{OFFSET:#06x}",
             adapter=fields.get("adapter"), proton=(args.proton / "version").read_text().strip(),
             guest_exit=status, cases=len(rows), compared_words=len(rows) * 384,
-            result_words=len(rows) * LANES, input_words=len(rows) * LANES,
+            result_words=len(rows) * LANES,
+            input_words=(len(rows) + sum(name.endswith("_direct") for name in expected)) * LANES,
             emitter_sha256=digest(args.emitter), shaders=shaders,
             dxc_sha256=digest(dxc), guest_sha256=digest(exe),
             d3d12_dlls={name: digest(trial / name) for name in ("d3d12.dll", "d3d12core.dll")},
