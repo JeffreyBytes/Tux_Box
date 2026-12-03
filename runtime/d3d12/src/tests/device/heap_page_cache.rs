@@ -123,3 +123,33 @@ fn failed_imports_are_not_cached_and_live_entries_are_bounded() {
     assert_eq!(cache.entries.len(), LIMIT - SWEEP + 1);
     assert_eq!(cache.sweep.len(), cache.entries.len());
 }
+
+#[test]
+fn live_single_pages_do_not_keep_a_span_out_of_the_cache() {
+    // A queue page mapping holds its single-page piece live, and once
+    // LIMIT of those filled a shared cache, a cluster window was never cached.
+    // Every page of the window then imported the whole window again.
+    let mut pieces = PieceCaches::default();
+    let pages: Vec<_> = (0..LIMIT as u64)
+        .map(|n| {
+            let (cache, key) = pieces.cache_for(n * PAGE, PAGE).unwrap();
+            cache.get_or_open(key, |_| true, || Ok::<_, ()>(Arc::new(n))).unwrap()
+        })
+        .collect();
+    let window = 0x1_0000_0000;
+    let (cache, key) = pieces.cache_for(window, 32 * PAGE).unwrap();
+    let first = cache.get_or_open(key, |_| true, || Ok::<_, ()>(Arc::new(u64::MAX))).unwrap();
+    let (cache, key) = pieces.cache_for(window, 32 * PAGE).unwrap();
+    let again =
+        cache.get_or_open(key, |_| true, || Err(())).expect("the live window must be found, not imported again");
+    assert!(Arc::ptr_eq(&first, &again));
+    drop(pages);
+}
+
+#[test]
+fn piece_caches_refuse_ranges_no_key_describes() {
+    let mut pieces = PieceCaches::<u32>::default();
+    assert!(pieces.cache_for(0x1_0000_0000 + 4096, PAGE).is_none());
+    assert!(pieces.cache_for(0x1_0000_0000, 2 * PAGE + 1).is_none());
+    assert!(pieces.cache_for(0x1_0000_0000, PAGE * PAGE).is_none());
+}
