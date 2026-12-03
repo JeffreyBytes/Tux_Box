@@ -53,7 +53,7 @@ pub(crate) struct PagePools {
     // 1.2 MiB about five times a frame each, and its recording allocators
     // keep every import for 216 frames: about 4,500 live buffers.
     pub(super) loose: std::sync::Mutex<PageCache<ImportedHeap>>,
-    pub(super) pieces: std::sync::Mutex<PageCache<PieceHeap>>,
+    pub(super) pieces: std::sync::Mutex<PieceCaches<PieceHeap>>,
 }
 
 impl PagePools {
@@ -117,17 +117,12 @@ impl PagePools {
             }
             Ok(Arc::new(PieceHeap { native }))
         };
-        let key = if bytes == u64::from(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT) {
-            Some(address)
-        } else {
-            span_key(address, bytes)
-        };
-        if let Some(key) = key {
+        let mut caches = self.pieces.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((pieces, key)) = caches.cache_for(address, bytes) {
             use std::sync::atomic::AtomicU64;
             static OPEN: AtomicU64 = AtomicU64::new(0);
             static HIT: AtomicU64 = AtomicU64::new(0);
             let mut opened = false;
-            let mut pieces = self.pieces.lock().unwrap_or_else(|e| e.into_inner());
             let result = pieces.get_or_open(
                 key,
                 |_| true,
@@ -145,6 +140,7 @@ impl PagePools {
             }
             return result;
         }
+        drop(caches);
         open()
     }
 

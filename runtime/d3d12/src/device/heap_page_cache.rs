@@ -70,6 +70,32 @@ impl<T> PageCache<T> {
     }
 }
 
+/// Pieces of GPU tiles and scattered imports, cached by the pages they cover.
+/// Single pages and spans keep separate bounds: a queue page mapping holds its
+/// single-page piece live, and thousands of those must not keep a span shared
+/// by many pages out of its cache, or each page imports the span again.
+pub(super) struct PieceCaches<T> {
+    pages: PageCache<T>,
+    spans: PageCache<T>,
+}
+
+impl<T> Default for PieceCaches<T> {
+    fn default() -> Self {
+        Self { pages: PageCache::default(), spans: PageCache::default() }
+    }
+}
+
+impl<T> PieceCaches<T> {
+    /// The cache and key for an import of `bytes` at `base`, or `None` when no
+    /// key describes the range and it is never shared.
+    pub(super) fn cache_for(&mut self, base: u64, bytes: u64) -> Option<(&mut PageCache<T>, u64)> {
+        if bytes == PAGE {
+            return base.is_multiple_of(PAGE).then_some((&mut self.pages, base));
+        }
+        span_key(base, bytes).map(|key| (&mut self.spans, key))
+    }
+}
+
 #[cfg(test)]
 #[path = "../tests/device/heap_page_cache.rs"]
 mod tests;

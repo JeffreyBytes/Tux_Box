@@ -1184,7 +1184,7 @@ pub(super) extern "system" fn unregister_pages(device: &Device, token: usize) {
 
 #[path = "heap_page_cache.rs"]
 mod heap_page_cache;
-use heap_page_cache::{PageCache, span_key};
+use heap_page_cache::{PageCache, PieceCaches, span_key};
 
 struct PagePool {
     start: u64,
