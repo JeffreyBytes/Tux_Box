@@ -621,7 +621,7 @@ impl<'a> Emitter<'a> {
                 return self.ws(&hi(&cout), &format!("carry{t}.y"));
             }
             if self.resolve_wave32 {
-                return self.ws(&cout, &format!("WaveActiveBallot((exec_lo & tb_lane_bit) != 0u && t{t}o != 0u).x"));
+                return self.ws(&cout, &format!("WaveActiveBallot(and((exec_lo & tb_lane_bit) != 0u, t{t}o != 0u)).x"));
             }
             self.ws(&cout, &format!("select((exec_lo & 1u) != 0u, t{t}o, 0u)"))?;
             if self.one_word_vector_mask() {

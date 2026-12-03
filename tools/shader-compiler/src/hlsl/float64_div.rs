@@ -302,7 +302,7 @@ impl Emitter<'_> {
             }
             self.touch(&cout);
             if self.resolve_wave32 {
-                self.ws(&cout, &format!("WaveActiveBallot((exec_lo & tb_lane_bit) != 0u && t{t}v != 0u).x"))?;
+                self.ws(&cout, &format!("WaveActiveBallot(and((exec_lo & tb_lane_bit) != 0u, t{t}v != 0u)).x"))?;
                 return Ok(true);
             }
             self.ws(&cout, &format!("((exec_lo & 1u) != 0u) ? t{t}v : 0u"))?;

@@ -107,7 +107,7 @@ impl<'a> Emitter<'a> {
             self.int_compare(m, &s[0], &s[1])?
         };
         if self.resolve_wave32 {
-            let vote = format!("WaveActiveBallot((exec_lo & tb_lane_bit) != 0u && {c}).x");
+            let vote = format!("WaveActiveBallot(and((exec_lo & tb_lane_bit) != 0u, {c})).x");
             return self.ws(if m.starts_with("v_cmpx_") { &Opnd::ExecLo } else { &d }, &vote);
         }
         if m.starts_with("v_cmpx_") {
@@ -121,7 +121,7 @@ impl<'a> Emitter<'a> {
         if self.packed.as_ref().is_some_and(|p| p.ballots.contains(&self.cur_idx)) {
             let t = self.tmp;
             self.tmp += 1;
-            self.line(&format!("uint4 t{t}ballot = WaveActiveBallot(((exec_lo & 1u) != 0u) && {c});"));
+            self.line(&format!("uint4 t{t}ballot = WaveActiveBallot(and((exec_lo & 1u) != 0u, {c}));"));
             self.ws(&d, &format!("t{t}ballot.x"))?;
             return self.ws(&hi(&d), &format!("t{t}ballot.y"));
         }
@@ -322,7 +322,7 @@ impl<'a> Emitter<'a> {
             return Ok(());
         }
         if self.resolve_wave32 {
-            return self.ws(&cout, &format!("WaveActiveBallot((exec_lo & tb_lane_bit) != 0u && t{t}co != 0u).x"));
+            return self.ws(&cout, &format!("WaveActiveBallot(and((exec_lo & tb_lane_bit) != 0u, t{t}co != 0u)).x"));
         }
         self.ws(&cout, &format!("(exec_lo & 1u) * t{t}co"))?;
         if self.one_word_vector_mask() {

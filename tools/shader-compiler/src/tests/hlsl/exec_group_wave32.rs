@@ -493,3 +493,17 @@ fn resolve_counts_its_whole_masks() {
     assert!(shader.hlsl.contains("s20 = countbits(s21);"), "{}", shader.hlsl);
     assert!(!shader.hlsl.contains("tb_bal"), "{}", shader.hlsl);
 }
+
+#[test]
+fn a_resolve_ballots_without_branching_on_its_lane() {
+    // s_mov_b32 s12, exec_lo; v_cmp_lt_u32 s21, 1000, v0; s_bcnt1_i32_b32 s20, s21; v_mov_b32 v10, s20
+    let words = [0xbe8c_037e, 0xd4c1_0015, 0x0002_00ff, 1000, 0xbe94_0f15, 0x7e14_0214, 0xbf81_0000];
+    let shader = translate(&synthetic_resolve_wave32(&words)).expect("translate wave32");
+    assert!(shader.hlsl.contains("WaveActiveBallot(and((exec_lo & tb_lane_bit) != 0u, "), "{}", shader.hlsl);
+    // `&&` evaluates its right side only on the lanes where the left one holds: a branch per lane
+    // around the ballot's operand. With a second branch on the same condition after the ballot,
+    // NVIDIA's compiled program never ended.
+    for line in shader.hlsl.lines().filter(|line| line.contains("WaveActiveBallot(")) {
+        assert!(!line.contains("&&"), "{line}");
+    }
+}
