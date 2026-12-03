@@ -49,8 +49,8 @@ fn uninitialized_padding_is_skipped_during_profile_validation() {
 fn the_full_sdk_2_4_record_is_accepted() {
     assert_eq!(SDK_2_0_BYTES, 72);
     assert_eq!(SDK_2_4_BYTES, 80);
-    assert_eq!(PROFILE_20004_DEFAULT[18], 0, "GTA6 zeroes the args size");
-    assert_eq!(PROFILE_20004_DEFAULT[19], 0, "GTA6 zeroes the payload size");
+    assert_eq!(PROFILE_20004_DEFAULT[18], 0, "the profiled title zeroes the args size");
+    assert_eq!(PROFILE_20004_DEFAULT[19], 0, "the profiled title zeroes the payload size");
     assert!(accepts_20004(&prefix(&PROFILE_20004_DEFAULT)));
     // The factory itself, not only the record comparison, takes all 80 bytes
     // that the 1.0.2.1 title passes.

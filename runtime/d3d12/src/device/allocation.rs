@@ -374,7 +374,7 @@ pub(super) fn allocation_info_for(
 
 /// Requirements of a 2D texture with an undefined layout at 4 KiB alignment.
 ///
-/// XG lays these out as the 4 KiB swizzle. GTA sizes its texture memory and its file
+/// XG lays these out as the 4 KiB swizzle. The profiled title sizes its texture memory and its file
 /// reads with this answer, then creates the texture with that swizzle. A host driver may
 /// use smaller tiles for narrow images, and a read that does not fit its stream fails.
 /// Keep the host's answer when it needs more, so host heap placements still fit.
@@ -403,7 +403,7 @@ fn small_texture(
 }
 
 // Like GetResourceAllocationInfo, this Xbox vtable entry places the struct
-// return pointer before the device. GTA queries default, upload and readback.
+// return pointer before the device. The profiled title queries default, upload and readback.
 /// # Safety
 ///
 /// The proxy contract (`proxy` module docs), with the struct return pointer `out` first.
