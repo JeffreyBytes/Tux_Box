@@ -1,24 +1,46 @@
-"""Generate BC1, BC3, BC4, BC5 and BC7 tables by querying a local reference codec.
+"""Generate BC1, BC3, BC4, BC5 and BC7 Rust tables from synthetic probe measurements.
 
-Build table_probe for Windows with cargo build --release -p tuxbox-xcrdapi-codec
---example table_probe. Run this script with the output directory followed by
-the probe command and its BCPack.dll argument. On Linux prefix the command
-with wine and use a Windows path to the DLL.
+Run python gen_tables.py OUTPUT to regenerate using only Python. The measurement
+file records each probe request (format and lane symbols, or a BC7 control header)
+followed by the response bytes in hex. An optional probe command after OUTPUT
+uses a live codec with the same request/response protocol instead.
 """
 import argparse
+from functools import partial
 import itertools
 from pathlib import Path
 import subprocess
 import tempfile
 
 
-def query(command, requests):
+def read_measurements(path):
+    measured = {}
+    for line in path.read_text(encoding="ascii").splitlines():
+        request, response = line.rsplit(" ", 1)
+        if request in measured:
+            raise ValueError(f"duplicate measurement for {request}")
+        measured[request] = bytes.fromhex(response)
+
+    def lookup(requests):
+        try:
+            return [measured[request] for request in requests]
+        except KeyError as exc:
+            raise ValueError(f"missing measurement for {exc.args[0]}") from exc
+
+    return lookup
+
+
+def run_probe(command, requests):
     # A Wine service can inherit a pipe and keep it open after the probe exits.
     with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as output:
         subprocess.run(command, input="".join(f"{r}\n" for r in requests),
                        stdout=output, text=True, check=True)
         output.seek(0)
-        responses = [bytes.fromhex(line) for line in output]
+        return [bytes.fromhex(line) for line in output]
+
+
+def query(reference, requests):
+    responses = reference(requests)
     for request, response in zip(requests, responses, strict=True):
         kind = request.split(" ", 1)[0]
         expected = 2 if kind == "control" else 8 if kind in ("1", "4") else 16
@@ -56,14 +78,14 @@ ALPHA_CODES = (0, 2, 3, 4, 5, 6, 7, 1)
 COLOUR_CODES = (0, 2, 3, 1)
 
 
-def ranks(command, fmt, lane, count):
+def ranks(reference, fmt, lane, count):
     requests = []
     for symbol in range(count):
         lanes = symbols(fmt)
         lanes[lane][0] = symbol
         requests.append(probe(fmt, lanes))
     result = []
-    for block in query(command, requests):
+    for block in query(reference, requests):
         if count == 64:
             pair = indices(block[2:8], 3, 2)
             result.append([ALPHA_CODES.index(v) for v in pair])
@@ -76,7 +98,7 @@ def ranks(command, fmt, lane, count):
     return result
 
 
-def window(command):
+def window(reference):
     requests = []
     for slot in range(1, 256):
         # Block zero reads slot (-distance) mod 256. Lane zero is zigzag signed.
@@ -84,10 +106,10 @@ def window(command):
         lanes = symbols(1)
         lanes[0][0] = 2 * distance if distance >= 0 else -2 * distance - 1
         requests.append(probe(1, lanes))
-    return [[0] * 6] + [colour_endpoints(block) for block in query(command, requests)]
+    return [[0] * 6] + [colour_endpoints(block) for block in query(reference, requests)]
 
 
-def bcn_dictionary(command, fmt, pairs, quads):
+def bcn_dictionary(reference, fmt, pairs, quads):
     base = symbols(fmt)
     # Select zero residuals using the measured rank tables.
     pair_lanes = {3: range(3, 7), 4: range(4, 12), 5: range(4, 12)}[fmt]
@@ -102,7 +124,7 @@ def bcn_dictionary(command, fmt, pairs, quads):
         base[1][:] = [distance] if fmt == 4 else split(distance)
         requests.append(probe(fmt, base))
     entries = []
-    for block in query(command, requests):
+    for block in query(reference, requests):
         ep, ix = [], []
         for offset in range(0, len(block), 8):
             part = block[offset:offset + 8]
@@ -122,7 +144,7 @@ COLOUR_BITS = (4, 6, 5, 7, 5, 7, 7, 5)
 ALPHA_BITS = (0, 0, 0, 0, 6, 8, 7, 5)
 
 
-def bc7_controls(command):
+def bc7_controls(reference):
     headers = []
     requests = []
     for mode in range(8):
@@ -132,7 +154,7 @@ def bc7_controls(command):
             header = ((part | rotation | selection << 2) << (mode + 1)) | (1 << mode)
             headers.append((mode, part, rotation, selection))
             requests.append(f"control {header}")
-    controls = dict(zip(headers, query(command, requests), strict=True))
+    controls = dict(zip(headers, query(reference, requests), strict=True))
     if len(set(controls.values())) != 285:
         raise ValueError("BC7 controls are incomplete")
     return controls
@@ -176,7 +198,7 @@ def bc7_fields(block, mode, rotation):
     return fields, ix
 
 
-def bc7_dictionary(command, controls):
+def bc7_dictionary(reference, controls):
     # These projections expose every predictor bit the supported BC7 modes can use.
     # Rotation gives each channel eight bits in subset zero. Mode 3 supplies the
     # two-subset RGB endpoints, mode 7 their alpha, and mode 2 three-subset RGB.
@@ -187,7 +209,7 @@ def bc7_dictionary(command, controls):
         lanes[1][:] = split(distance)
         lanes[15][:] = controls[mode, 0, rotation, 0]
         requests.append(probe(7, lanes))
-    blocks = iter(query(command, requests))
+    blocks = iter(query(reference, requests))
     result = []
     for _ in range(255):
         endpoints, indices_ = {}, {}
@@ -233,33 +255,37 @@ def array(name, rust_type, items, per_line=1):
     return f"/// {descriptions[name]}\n#[rustfmt::skip]\npub const {name}: [{rust_type}; {len(items)}] = [\n" + "\n".join(lines) + "\n];\n"
 
 
-def generate(command):
+def generate(reference):
     source = {}
-    quads = ranks(command, 1, 8, 256)
-    source[1] = [array("WINDOW", "[u8; 6]", window(command)), array("QUADS", "[u8; 4]", quads, 8)]
+    quads = ranks(reference, 1, 8, 256)
+    source[1] = [array("WINDOW", "[u8; 6]", window(reference)), array("QUADS", "[u8; 4]", quads, 8)]
     for fmt, ep_width, ix_width in ((3, 8, 32), (4, 2, 16), (5, 4, 32)):
-        pairs = ranks(command, fmt, 3 if fmt == 3 else 4, 64)
+        pairs = ranks(reference, fmt, 3 if fmt == 3 else 4, 64)
         tables = [array("PAIRS", "[u8; 2]", pairs, 8)]
-        quads = ranks(command, 3, 10, 256) if fmt == 3 else []
+        quads = ranks(reference, 3, 10, 256) if fmt == 3 else []
         if quads:
             tables.append(array("QUADS", "[u8; 4]", quads, 8))
-        entries = bcn_dictionary(command, fmt, pairs, quads)
+        entries = bcn_dictionary(reference, fmt, pairs, quads)
         tables.append(array("DICTIONARY", f"([u8; {ep_width}], [u8; {ix_width}])", entries))
         source[fmt] = tables
-    controls = bc7_controls(command)
+    controls = bc7_controls(reference)
     rows = sorted(([e, o, *hdr] for hdr, (e, o) in controls.items()), key=lambda row: (row[1], row[0]))
     source[7] = [array("CONTROLS", "[u8; 6]", rows, 6),
-                 array("DICTIONARY", "(u8, [u8; 24], [u8; 32])", bc7_dictionary(command, controls))]
+                 array("DICTIONARY", "(u8, [u8; 24], [u8; 32])", bc7_dictionary(reference, controls))]
     return source
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
-    parser.add_argument("command", nargs="+")
+    parser.add_argument("command", nargs="*", help="optional live reference probe and its arguments")
     args = parser.parse_args()
-    source = generate(args.command)
+    if args.command:
+        reference = partial(run_probe, args.command)
+    else:
+        reference = read_measurements(Path(__file__).with_name("table_measurements.txt"))
+    source = generate(reference)
     args.output.mkdir(parents=True, exist_ok=True)
     for fmt, tables in source.items():
         header = f"//! BC{fmt} format tables measured with synthetic BCPack streams by gen_tables.py.\n\n"
-        (args.output / f"bc{fmt}.rs").write_text(header + "\n".join(tables), encoding="utf-8")
+        (args.output / f"bc{fmt}.rs").write_text(header + "\n".join(tables), encoding="utf-8", newline="\n")
