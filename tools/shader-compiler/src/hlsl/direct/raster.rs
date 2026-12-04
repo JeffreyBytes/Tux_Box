@@ -7,10 +7,12 @@ mod half_interp;
 mod kill;
 mod mesh;
 pub(in crate::hlsl) use mesh::lower_mesh;
+mod mesh_views;
 mod quad;
 mod resource_region;
 mod resources;
 mod vertex;
+mod wave_select;
 
 use super::*;
 use crate::hlsl::{params::Param, sig_lookup};

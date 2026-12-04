@@ -1,6 +1,6 @@
 //! Fixed raster bindings. Table addresses and descriptor words are symbolic:
 //! A resolved buffer count is also available to numeric instructions.
-use super::{Defined, Enc, Insn, Lowering, Opnd, Reg, Res, quad::QuadExec};
+use super::{Defined, Enc, Insn, Lowering, Opnd, Reg, Res, mesh_views, quad::QuadExec};
 use std::collections::BTreeMap;
 
 pub(super) fn entry(l: &mut Lowering, defined: &mut BTreeMap<Reg, Defined>) -> Result<(), String> {
@@ -130,7 +130,7 @@ pub(super) fn lower(
             }
             let heap = match l.em.res.get(&i).map(Vec::as_slice) {
                 Some([Res::HeapLoad(src)])
-                    if (width == 8 && l.em.ex.stage != crate::Stage::Mesh
+                    if (width == 8
                         || width == 4 && matches!(l.em.ex.stage, crate::Stage::Vertex | crate::Stage::Mesh))
                         && defined.get(&Reg::S(*base)) == Some(&Defined::HeapTable)
                         && !l.em.heap_writes
@@ -241,8 +241,9 @@ pub(super) fn lower(
         else {
             return Err("direct: raster texture load operands".into());
         };
-        let Some([view @ (Res::Tex(_, dim @ (1 | 5)) | Res::Uav(_, dim @ 1) | Res::HeapTexture(_, dim @ 1))]) =
-            l.em.res.get(&i).map(Vec::as_slice)
+        let volume = l.em.ex.stage == crate::Stage::Mesh && ins.raw[1] >> 30 == 0;
+        let Some([view @ (Res::Tex(_, dim @ (1 | 2 | 5)) | Res::Uav(_, dim @ 1) | Res::HeapTexture(_, dim @ 1))]) =
+            l.em.res.get(&i).map(Vec::as_slice).filter(|view| volume || !matches!(view, [Res::Tex(_, 2)]))
         else {
             return Err(format!(
                 "direct: unsupported raster texture binding for {} at {:#x}",
@@ -259,7 +260,7 @@ pub(super) fn lower(
         if ins.aux.imm != i64::from(*dim) {
             return Err("direct: raster texture load dimension disagrees with the view".into());
         }
-        let coords = 2 + u8::from(*dim == 5) + u8::from(ins.mnemonic == "image_load_mip");
+        let coords = 2 + u8::from(matches!(*dim, 2 | 5)) + u8::from(ins.mnemonic == "image_load_mip");
         read_image(l, block, ins, *dst, addresses, coords, defined)?;
         return Ok(true);
     }
@@ -288,7 +289,8 @@ pub(super) fn lower(
             ins.mnemonic.as_str(),
             "buffer_load_format_x" | "buffer_load_format_xy" | "buffer_load_format_xyz" | "buffer_load_format_xyzw"
         );
-    if packed || heap_format || (ins.enc == Enc::Mubuf && ins.mnemonic.starts_with("buffer_load_dword")) {
+    let typed = mesh_views::typed_load(l, ins, view)?;
+    if packed || heap_format || typed || (ins.enc == Enc::Mubuf && ins.mnemonic.starts_with("buffer_load_dword")) {
         let ([Opnd::Vgpr(dst)], [address, Opnd::Sgpr(base), offset]) = (ins.dst.as_slice(), ins.src.as_slice()) else {
             return Err("direct: malformed raster buffer load".into());
         };
@@ -303,13 +305,17 @@ pub(super) fn lower(
             {
                 return Err("direct: unsupported packed raster buffer view or format".into());
             }
-        } else if !matches!(view, Some([Res::Raw(_, false) | Res::Buf(_, false) | Res::CbDyn(_) | Res::HeapRaw(_)])) {
+        } else if !typed
+            && !matches!(view, Some([Res::Raw(_, false) | Res::Buf(_, false) | Res::CbDyn(_) | Res::HeapRaw(_)]))
+        {
             return Err("direct: unresolved raster buffer load".into());
         }
         // A read-only buffer at a wave-uniform address returns the same word
         // in every active mesh lane. Check before replacing the destination:
-        // the index or byte offset can occupy that very register.
+        // the index or byte offset can occupy that very register. Another
+        // stage can write a typed UAV between the reads of two lanes.
         let mut uniform = l.em.ex.stage == crate::Stage::Mesh
+            && !matches!(view, Some([Res::TBuf(_, true)]))
             && matches!(offset, Opnd::Sgpr(_) | Opnd::ConstInt(_) | Opnd::Literal(_));
         l.check_raster_operand(offset, defined)?;
         if ins.aux.mask & 3 != 0 {
@@ -490,11 +496,15 @@ fn sample(l: &mut Lowering, block: usize, ins: &Insn, defined: &mut BTreeMap<Reg
     else {
         return Err("direct: raster sample operands".into());
     };
-    let Some([view @ (Res::Tex(_, dim @ (1 | 3 | 5)) | Res::HeapTexture(_, dim @ (1 | 5))), sampler_view]) =
+    let Some([view @ (Res::Tex(_, dim) | Res::HeapTexture(_, dim)), sampler_view]) =
         l.em.res.get(&i).map(Vec::as_slice)
     else {
         return Err(format!("direct: {} requires a supported texture view and sampler", ins.mnemonic));
     };
+    let line_or_volume = mesh_views::line_or_volume_sample(l, ins, view);
+    if line_or_volume.is_none() && !matches!(view, Res::Tex(_, 1 | 3 | 5) | Res::HeapTexture(_, 1 | 5)) {
+        return Err(format!("direct: {} requires a supported texture view and sampler", ins.mnemonic));
+    }
     let cube = *dim == 3;
     if cube && (ins.aux.imm != 3 || ins.mnemonic != "image_sample_lz" || ins.raw[1] >> 30 != 0) {
         return Err("direct: unsupported raster cube sampling operation".into());
@@ -567,7 +577,8 @@ fn sample(l: &mut Lowering, block: usize, ins: &Insn, defined: &mut BTreeMap<Reg
         | Res::CodeTbl => return Err("direct: unresolved raster sampler".into()),
     }
     let lod = ins.mnemonic.trim_end_matches("_o") == "image_sample_l";
-    let result = read_image(l, block, ins, *dst, addresses, 2 + u8::from(array || cube) + u8::from(lod), defined);
+    let coords = line_or_volume.unwrap_or(2 + u8::from(array || cube) + u8::from(lod));
+    let result = read_image(l, block, ins, *dst, addresses, coords, defined);
     l.res_override = None;
     result
 }

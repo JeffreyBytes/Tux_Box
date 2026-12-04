@@ -166,8 +166,17 @@ impl Scope {
     pub fn after_return(self, l: &mut Lowering, state: &mut State) -> usize {
         let written = self.scalar_writes(l, self.target);
         *state = self.other_arm;
+        // This path skipped those writes. A mesh table, heap or root pointer
+        // names one value, so the later join still tells it from a rewrite.
+        let mesh = l.em.ex.stage == crate::Stage::Mesh;
         state.defined.retain(|r, v| {
-            !written.contains(r) || matches!(v, Defined::Word | Defined::LowHalf | Defined::HeapSamplerWord(..))
+            !written.contains(r)
+                || matches!(v, Defined::Word | Defined::LowHalf | Defined::HeapSamplerWord(..))
+                || mesh
+                    && matches!(
+                        v,
+                        Defined::HeapTable | Defined::MeshHeapUpper | Defined::Table(_) | Defined::RawAddress(..)
+                    )
         });
         l.body.seal(self.after);
         self.after

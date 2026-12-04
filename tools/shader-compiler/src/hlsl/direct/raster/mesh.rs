@@ -82,7 +82,7 @@ pub(in crate::hlsl) fn lower_mesh(ex: &ShaderExtract, insns: Vec<Insn>) -> Resul
             em.compute_heap = true;
         }
         em.mesh_bindings = Some(layout);
-        em.resolve_resources()?;
+        em.resolve_resources().map_err(|reason| format!("direct: unresolved mesh resource ({reason})"))?;
         em.resolve_structured_strides();
         em.prepare_field_reads();
     }
@@ -144,7 +144,7 @@ pub(in crate::hlsl) fn lower_mesh(ex: &ShaderExtract, insns: Vec<Insn>) -> Resul
         if forward.next() == Some(i) {
             block = forward.enter(&mut l, block, &mut state)?;
         }
-        if matches!(ins.mnemonic.as_str(), "s_branch" | "s_cbranch_scc0" | "s_cbranch_scc1") {
+        if ins.mnemonic == "s_branch" || branch::conditional(ins) {
             let target = if ins.pc() + 4 + 4 * ins.aux.imm == export_pc {
                 em.insns.len()
             } else {
@@ -185,6 +185,9 @@ pub(in crate::hlsl) fn lower_mesh(ex: &ShaderExtract, insns: Vec<Insn>) -> Resul
         if l.raster_scratch(block, ins, defined)? {
             continue;
         }
+        if l.mesh_wave_mask(block, ins, defined)? {
+            continue;
+        }
         let reg = match (ins.mnemonic.as_str(), ins.dst.as_slice(), ins.src.as_slice()) {
             ("s_nop" | "v_nop" | "s_waitcnt" | "s_inst_prefetch", _, _) => continue,
             ("s_mov_b64", [Opnd::ExecLo], [Opnd::ConstInt(-1)]) => continue,
@@ -215,6 +218,12 @@ pub(in crate::hlsl) fn lower_mesh(ex: &ShaderExtract, insns: Vec<Insn>) -> Resul
                 l.body.write(Reg::S(*dst), block, value);
                 Reg::S(*dst)
             }
+            ("v_readfirstlane_b32", _, _) => {
+                return Err(format!(
+                    "direct: mesh v_readfirstlane_b32 needs a wave-uniform source at {:#x}",
+                    ins.offset
+                ));
+            }
             (
                 op @ ("v_mbcnt_lo_u32_b32" | "v_mbcnt_hi_u32_b32"),
                 [dst @ Opnd::Vgpr(_)],
@@ -233,14 +242,21 @@ pub(in crate::hlsl) fn lower_mesh(ex: &ShaderExtract, insns: Vec<Insn>) -> Resul
                 l.body.write(reg, block, result);
                 reg
             }
+            // Two scalar words of the guest's unsigned division and clamp
+            // idioms. The SCC they set stays undefined for later branches.
+            ("s_not_b32" | "s_min_u32", [dst @ Opnd::Sgpr(_)], sources) => {
+                for src in sources {
+                    l.check_raster_operand(src, defined)?;
+                }
+                l.instruction(i, block)?;
+                l.reg(dst)?
+            }
             ("s_cselect_b32", _, _) if !defined.contains_key(&Reg::Scc) => {
                 return Err("direct: unsupported mesh scalar select".into());
             }
             _ => l.raster_alu(block, ins, defined)?,
         };
-        let uniform = matches!(reg, Reg::V(_))
-            && ins.mnemonic == "v_mov_b32"
-            && matches!(ins.src.as_slice(), [Opnd::Sgpr(_) | Opnd::ConstInt(_) | Opnd::ConstF32(_) | Opnd::Literal(_)]);
+        let uniform = l.mesh_uniform_write(block, ins, defined);
         defined.insert(reg, if uniform { Defined::WaveUniform } else { Defined::Word });
     }
     // Converge all paths before the workgroup-wide output allocation and barrier.

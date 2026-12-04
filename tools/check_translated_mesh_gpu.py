@@ -26,6 +26,132 @@ SOURCE_CASES = tuple(f"{name}-{count}" for count in COUNTS for name in ("plain",
                                                                                          "bound-3", "bound-raw-3", "bound-constants-3", "clip-attributes-3", "scratch-3", "branch-3", "branch-67", "bound-first-3")
 
 DIRECT_CASES = (*(f"plain-{count}" for count in COUNTS), "bad-index", "wide-128", "widest-128", "bound-3", "bound-raw-3", "bound-constants-3", "clip-attributes-3", "scratch-3", "branch-3", "branch-67", "bound-first-3")
+
+# Guards that narrow EXEC to part of a group. The group exports all 128 lanes,
+# so the triangle can use a lane the guard leaves out. Each entry names the
+# triangle's three lanes and a program that leaves each lane's value in v40
+# and the value that lane must hold in v41. The v41 selects use only the lane
+# or wave index, and their constants are worked out by hand in the comments.
+# Count 67 keeps wave 0 whole and lanes 64 to 66 of wave 1. Count 3 keeps
+# lanes 0 to 2 and leaves wave 1 empty. Scalar instructions run once in a wave
+# with any lane left, for all of its lanes. Vector writes reach kept lanes only.
+MASK = {
+    # Lanes 2 and 66 take the guarded 0.5. Lane 67 keeps its earlier 2.0.
+    "mixed-67": ((2, 66, 67), """v_mov_b32 v40, 2.0
+s_mov_b32 s21, 67
+s_mov_b64 s[44:45], exec
+v_cmpx_gt_u32 s21, v1
+s_cbranch_execz 1
+v_mov_b32 v40, 0.5
+s_mov_b64 exec, s[44:45]
+v_cmp_eq_u32 vcc, 67, v1
+v_cndmask_b32 v41, 0.5, 2.0, vcc
+"""),
+    # Wave 0 enters and replaces its scalar, also for lane 3, which the guard
+    # leaves out. Wave 1 branches past the write, so lane 64 reads 2.0.
+    "empty-3": ((2, 3, 64), """s_mov_b32 s30, 2.0
+s_mov_b32 s21, 3
+s_mov_b64 s[44:45], exec
+v_cmpx_gt_u32 s21, v1
+s_cbranch_execz 1
+s_mov_b32 s30, 0.5
+s_mov_b64 exec, s[44:45]
+v_mov_b32 v40, s30
+v_cmp_eq_u32 vcc, 64, v1
+v_cndmask_b32 v41, 0.5, 2.0, vcc
+"""),
+    # Both waves enter. Each writes its own scalar once: 0.5 in wave 0 and 1.0
+    # in wave 1, where lanes 66 (kept) and 127 (left out) both read it.
+    "scalar-67": ((1, 66, 127), """s_mov_b32 s30, 2.0
+s_mov_b32 s21, 67
+s_mov_b64 s[44:45], exec
+v_cmpx_gt_u32 s21, v1
+s_cbranch_execz 2
+s_cmp_eq_u32 s1, 0
+s_cselect_b32 s30, 0.5, 1.0
+s_mov_b64 exec, s[44:45]
+v_mov_b32 v40, s30
+v_cmp_gt_u32 vcc, 64, v1
+v_cndmask_b32 v41, 1.0, 0.5, vcc
+"""),
+    # A scalar branch inside the guard. Wave 0 falls through and lane 1 takes
+    # 0.5. Wave 1 jumps to the other arm, which doubles lane 66 to 4.0. Lane
+    # 67 is in the wave that doubles, outside the guard, and keeps 2.0.
+    "branch-67": ((1, 66, 67), """v_mov_b32 v40, 2.0
+s_mov_b32 s21, 67
+s_mov_b64 s[44:45], exec
+v_cmpx_gt_u32 s21, v1
+s_cbranch_execz 5
+s_cmp_lg_u32 s1, 0
+s_cbranch_scc1 2
+v_mov_b32 v40, 0.5
+s_branch 1
+v_add_f32 v40, v40, v40
+s_mov_b64 exec, s[44:45]
+v_cmp_eq_u32 vcc, 66, v1
+v_cndmask_b32 v41, 0.5, 4.0, vcc
+v_cmp_eq_u32 vcc, 67, v1
+v_cndmask_b32 v41, v41, 2.0, vcc
+"""),
+    # An inner guard keeps the odd lanes of the outer one. Kept lanes take
+    # 0.5, odd kept lanes add 1.0, and after the inner restore every kept lane
+    # doubles. Lane 65 holds (0.5 + 1.0) * 2 = 3.0, lane 66 holds 0.5 * 2 =
+    # 1.0, and lane 67, odd but outside the outer guard, keeps 2.0.
+    "nested-67": ((65, 66, 67), """v_mov_b32 v40, 2.0
+s_mov_b32 s21, 67
+s_mov_b64 s[44:45], exec
+v_cmpx_gt_u32 s21, v1
+s_cbranch_execz 8
+v_mov_b32 v40, 0.5
+v_and_b32 v43, 1, v1
+v_cmp_eq_u32 vcc, 1, v43
+s_and_saveexec_b64 s[46:47], vcc
+s_cbranch_execz 1
+v_add_f32 v40, 1.0, v40
+s_mov_b64 exec, s[46:47]
+v_add_f32 v40, v40, v40
+s_mov_b64 exec, s[44:45]
+v_cmp_eq_u32 vcc, 65, v1
+v_cndmask_b32 v41, 1.0, 3.0, vcc
+v_cmp_eq_u32 vcc, 67, v1
+v_cndmask_b32 v41, v41, 2.0, vcc
+"""),
+    # The narrowed mask saved inside the guard is all 64 lanes of wave 0, so
+    # both words are -1, and lanes 0 to 2 of wave 1, so its words are 7 and 0.
+    # A wrong low word leaves 0.5 and a wrong high word 2.0. Zero is required.
+    "saved-67": ((1, 66, 67), """s_mov_b32 s21, 67
+s_mov_b64 s[44:45], exec
+v_cmpx_gt_u32 s21, v1
+s_cbranch_execz 1
+s_mov_b64 s[46:47], exec
+s_mov_b64 exec, s[44:45]
+s_cmp_eq_u32 s1, 0
+s_cselect_b32 s32, -1, 7
+s_cselect_b32 s33, -1, 0
+s_cmp_eq_u32 s46, s32
+s_cselect_b32 s30, 0, 0.5
+s_cmp_eq_u32 s47, s33
+s_cselect_b32 s31, 0, 2.0
+v_mov_b32 v40, s30
+v_add_f32 v40, s31, v40
+v_mov_b32 v41, 0
+"""),
+}
+# A lane that holds anything else moves right and up by the size of the
+# difference. At any of the three corners that uncovers part of the grid.
+MASK_CHECK = """v_sub_f32 v42, v40, v41
+v_and_b32 v42, 0x7fffffff, v42
+v_add_f32 v21, v42, v21
+v_add_f32 v22, v42, v22
+"""
+MASK_CASES = tuple("mask-" + name for name in MASK)
+# Not drawn yet: the guest has no entry for these names. Append MASK_CASES to
+# SOURCE_CASES once translated_guest.cpp lists them.
+# The direct compiler refuses a narrowed EXEC in a mesh program. Once it
+# accepts one, enable the direct draws here; the guest runs each direct file
+# it finds for these names. The half-* cases need the same lowering.
+DIRECT_MASK_CASES = ()
+DIRECT_CASES += DIRECT_MASK_CASES
 CASES = (*SOURCE_CASES, *("direct-" + case for case in DIRECT_CASES))
 
 # Groups of 128 vertices with this many three-component elements beside their
@@ -55,16 +181,22 @@ v_add_f32 v21, s49, v21
 s_cmp_eq_u32 s20, 0"""
 
 
-def program(count, swizzle=False, bad_index=False, half=False, loop=False, lds=False, own=False, wide=0, bound=False, clip_attributes=False, scratch=False, branch=False, first_load=False):
+def program(count, swizzle=False, bad_index=False, half=False, loop=False, lds=False, own=False, wide=0, bound=False, clip_attributes=False, scratch=False, branch=False, first_load=False, mask=None):
     first = {67: 64, 128: 125}.get(count, 0)
     src = (SRC / "translated_shared_count.s").read_text()
     src = "\n".join(line for line in src.splitlines() if not line.startswith("//"))
     third = first + (3 if bad_index else 2)
     packed = first | ((first + 1) << 10) | (third << 20)
+    up, right = first + 1, first + 2
+    if mask:
+        low, up, right = MASK[mask][0]
+        packed = low | up << 10 | right << 20
     src = src.replace("s_mov_b32 s20, 3", f"s_mov_b32 s20, {count}")
     src = src.replace("v_mov_b32 v27, 0x00200400", f"v_mov_b32 v27, {packed:#x}")
-    src = src.replace("v_cmp_eq_u32 vcc, 2, v1", f"v_cmp_eq_u32 vcc, {first + 2}, v1")
-    src = src.replace("v_cmp_eq_u32 vcc, 1, v1", f"v_cmp_eq_u32 vcc, {first + 1}, v1")
+    src = src.replace("v_cmp_eq_u32 vcc, 2, v1", f"v_cmp_eq_u32 vcc, {right}, v1")
+    src = src.replace("v_cmp_eq_u32 vcc, 1, v1", f"v_cmp_eq_u32 vcc, {up}, v1")
+    if mask:
+        src = src.replace("s_cmp_eq_u32 s20, 0", MASK[mask][1] + MASK_CHECK + "s_cmp_eq_u32 s20, 0")
     if bound:
         # The root SRV contributes the word at byte four. Two root constants
         # complete the far corner. Either binding alone can collapse the triangle.
@@ -251,10 +383,11 @@ def main():
             wide = WIDE.get(case.split("-")[0], 0)
             bound = case.startswith("bound-")
             clip_attributes = case == "clip-attributes-3"
-            source.write_bytes(shader(assemble(a.llvm_mc, program(count, case.startswith("swizzle"), bad, case.startswith("half"),
+            mask = case.removeprefix("mask-") if case in MASK_CASES else None
+            source.write_bytes(shader(assemble(a.llvm_mc, program(128 if mask else count, case.startswith("swizzle"), bad, case.startswith("half"),
                                                                   case.startswith("loop"), lds, case.startswith("own"),
                                                                   wide, bound, clip_attributes, case == "scratch-3",
-                                                                  case.startswith("branch-"), case == "bound-first-3")),
+                                                                  case.startswith("branch-"), case == "bound-first-3", mask)),
                                       512 if lds else 0, wide, bound, clip_attributes))
             hlsl = trial / (case + ".hlsl")
             profile = trial / (case + ".profile")
