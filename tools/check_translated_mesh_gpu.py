@@ -21,11 +21,13 @@ from tools.frosty_gpu_guest import run_gpu_guest
 
 SRC = ROOT / "tools/reference/mesh"
 COUNTS = (3, 67, 128, 0, 129)
-SOURCE_CASES = tuple(f"{name}-{count}" for count in COUNTS for name in ("plain", "swizzle")) + ("bad-index", "half-3", "half-67", "half-128",
-                                                                                         "loop-3", "loop-67", "loop-128", "lds-128", "own-3", "wide-128", "widest-128",
-                                                                                         "bound-3", "bound-raw-3", "bound-constants-3", "clip-attributes-3", "scratch-3", "branch-3", "branch-67", "bound-first-3")
-
-DIRECT_CASES = (*(f"plain-{count}" for count in COUNTS), "bad-index", "wide-128", "widest-128", "bound-3", "bound-raw-3", "bound-constants-3", "clip-attributes-3", "scratch-3", "branch-3", "branch-67", "bound-first-3")
+DIRECT_CASES = (
+    *(f"plain-{count}" for count in COUNTS), "bad-index", "wide-128", "widest-128",
+    "bound-3", "bound-raw-3", "bound-constants-3", "clip-attributes-3", "scratch-3", "branch-3", "branch-67",
+    "bound-first-3", "bound-first-varying-67", "count-scc0-3", "count-scc1-67", "guard-first-3", "guard-first-67",
+)
+SOURCE_CASES = (*DIRECT_CASES, *(f"swizzle-{count}" for count in COUNTS), "half-3", "half-67", "half-128",
+                "loop-3", "loop-67", "loop-128", "lds-128", "own-3")
 
 # Guards that narrow EXEC to part of a group. The group exports all 128 lanes,
 # so the triangle can use a lane the guard leaves out. Each entry names the
@@ -384,11 +386,28 @@ def main():
             bound = case.startswith("bound-")
             clip_attributes = case == "clip-attributes-3"
             mask = case.removeprefix("mask-") if case in MASK_CASES else None
-            source.write_bytes(shader(assemble(a.llvm_mc, program(128 if mask else count, case.startswith("swizzle"), bad, case.startswith("half"),
-                                                                  case.startswith("loop"), lds, case.startswith("own"),
-                                                                  wide, bound, clip_attributes, case == "scratch-3",
-                                                                  case.startswith("branch-"), case == "bound-first-3", mask)),
-                                      512 if lds else 0, wide, bound, clip_attributes))
+            assembly = program(128 if mask else count, case.startswith("swizzle"), bad, case.startswith("half"),
+                               case.startswith("loop"), lds, case.startswith("own"), wide, bound, clip_attributes,
+                               case == "scratch-3", case.startswith("branch-"), case.startswith("bound-first-"), mask)
+            if case == "bound-first-varying-67":
+                # Only the first lane of wave one fetches the positive corner.
+                # Reading lane zero of wave zero, or each lane's own value, fails the draw.
+                assembly = assembly.replace("v_mov_b32 v28, 4", "v_cmp_eq_u32 vcc, 64, v1\nv_cndmask_b32 v28, 0, 4, vcc")
+            if case.startswith("guard-first-"):
+                leader = 64 if count == 67 else 0
+                guard = (f"v_cmp_eq_u32 vcc, {leader}, v1\nv_cndmask_b32 v35, 2.0, 0, vcc\n"
+                         "s_mov_b64 s[44:45], exec\nv_cmpx_gt_u32 s20, v1\ns_cbranch_execz 2\n"
+                         "v_readfirstlane_b32 s35, v35\nv_add_f32 v21, s35, v21\n"
+                         "s_mov_b64 exec, s[44:45]\n")
+                assembly = assembly.replace("s_cmp_eq_u32 s20, 0", guard + "s_cmp_eq_u32 s20, 0")
+            if case.startswith("count-"):
+                sense = case.split("-")[1]
+                cmp = "eq" if sense == "scc0" else "lg"
+                loop = (f"s_mov_b32 s36, 0\ns_add_u32 s36, s36, 1\ns_cmp_{cmp}_u32 s36, 3\n"
+                        f"s_cbranch_{sense} -3\ns_cmp_eq_u32 s36, 3\ns_cselect_b32 s37, 0, 2.0\n"
+                        "v_add_f32 v21, s37, v21\n")
+                assembly = assembly.replace("s_cmp_eq_u32 s20, 0", loop + "s_cmp_eq_u32 s20, 0")
+            source.write_bytes(shader(assemble(a.llvm_mc, assembly), 512 if lds else 0, wide, bound, clip_attributes))
             hlsl = trial / (case + ".hlsl")
             profile = trial / (case + ".profile")
             dxil = trial / (case + ".cso")

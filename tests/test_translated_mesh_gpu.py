@@ -136,7 +136,7 @@ class TranslatedMeshControlTests(unittest.TestCase):
         changed_upper = (*MESH_HEAP_READ_CODE[:12], 0xbe890381, *MESH_HEAP_READ_CODE[12:])
         def first_at_index_and_offset(byte_offset):
             # The first vector word supplies the structured index. The second
-            # supplies a byte offset, which must also be uniform for a broadcast.
+            # supplies a byte offset, which may vary before the first-lane broadcast.
             load = (0x7e400280, byte_offset, 0xe0303000, 0x80031e20, 0xbf8c3f70, 0x7e54051e)
             return mesh_heap_read((*MESH_HEAP_READ_CODE[:15], *load, *MESH_HEAP_READ_CODE[18:]))
 
@@ -145,7 +145,7 @@ class TranslatedMeshControlTests(unittest.TestCase):
             ("mapped", mesh_heap_read(), root(), True),
             ("strided", mesh_heap_stride(), root(strides=True), True),
             ("uniform index and offset", first_at_index_and_offset(0x7e420280), root(strides=True), True),
-            ("lane-dependent byte offset", first_at_index_and_offset(0x7e420301), root(strides=True), False),
+            ("lane-dependent byte offset", first_at_index_and_offset(0x7e420301), root(strides=True), True),
             ("pixel-only bitmap", mesh_heap_read(), root(bitmap=5), True),
             ("stride after pixel-only bitmap", mesh_heap_stride(), root(strides=True, bitmap=5), True),
             ("visible bitmap requires tracking", mesh_heap_read(), root(bitmap=7), False),
@@ -166,7 +166,7 @@ class TranslatedMeshControlTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 0 if valid else 65, result.stderr)
                     self.assertEqual(output.exists(), valid)
 
-    def test_mesh_first_lane_buffer_read_requires_a_uniform_address(self):
+    def test_mesh_first_lane_buffer_read_requires_a_converged_broadcast(self):
         compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
         assembler = shutil.which("llvm-mc")
         if not compiler or not assembler:
@@ -174,11 +174,17 @@ class TranslatedMeshControlTests(unittest.TestCase):
         code = program(3, bound=True, first_load=True)
         with TemporaryDirectory() as work:
             source = Path(work) / "mesh.dxbc"
-            for address, valid in (("4", True), ("v1", False)):
-                with self.subTest(address=address):
-                    source.write_bytes(shader(assemble(assembler, code.replace("v_mov_b32 v28, 4",
-                                                                               f"v_mov_b32 v28, {address}")), bound=True))
-                    out = Path(work) / (address + ".dxil")
+            read = "v_readfirstlane_b32 s28, v28"
+            for name, address, exchange, valid in (
+                ("uniform", "4", read, True),
+                ("varying", "v1", read, True),
+                ("masked", "v1", "v_cmpx_eq_u32 1, v1\n" + read, False),
+                ("wave branch", "v1", "s_cmp_eq_u32 s1, 0\ns_cbranch_scc0 1\n" + read, False),
+            ):
+                with self.subTest(name=name):
+                    assembly = code.replace("v_mov_b32 v28, 4", f"v_mov_b32 v28, {address}").replace(read, exchange)
+                    source.write_bytes(shader(assemble(assembler, assembly), bound=True))
+                    out = Path(work) / (name + ".dxil")
                     result = subprocess.run([compiler, source, "--dxil-out", out], capture_output=True, text=True)
                     self.assertEqual(result.returncode, 0 if valid else 65, result.stderr)
                     if not valid:

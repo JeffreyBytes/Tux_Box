@@ -19,6 +19,10 @@ pub(super) fn latches(code: &[Insn]) -> BTreeMap<usize, usize> {
 }
 
 pub(super) fn allowed(code: &[Insn], head: usize, latch: usize, latches: &BTreeMap<usize, usize>) -> bool {
+    // A loop containing only scalar comparisons cannot change its own exit condition.
+    if code[head..latch].iter().all(|ins| ins.enc == Enc::Sopc || ins.mnemonic == "s_nop") {
+        return false;
+    }
     if latches.iter().any(|(&h, &t)| (h, t) != (head, latch) && h >= head && t <= latch) {
         return false;
     }
@@ -78,7 +82,15 @@ fn body_writes(code: &[Insn]) -> BTreeSet<Reg> {
                 Opnd::Scc => {
                     out.insert(Reg::Scc);
                 }
-                _ => {}
+                Opnd::VccHi
+                | Opnd::ExecHi
+                | Opnd::M0
+                | Opnd::Null
+                | Opnd::ConstInt(_)
+                | Opnd::ConstF32(_)
+                | Opnd::Literal(_)
+                | Opnd::Raw(_)
+                | Opnd::Temp(_) => {}
             }
         }
         if branch::invalidates_condition(ins) {
@@ -117,7 +129,7 @@ pub(super) fn latch(
     }
     let scc = l.body.read(Reg::Scc, block);
     let zero = l.dx.i32(0);
-    let sense = if ins.mnemonic == "s_cbranch_scc1" { Predicate::Eq } else { Predicate::Ne };
+    let sense = if ins.mnemonic == "s_cbranch_scc1" { Predicate::Ne } else { Predicate::Eq };
     let repeat = l.compare(block, sense, scc, zero);
     let rounds = l.body.read(Reg::Guard, block);
     let one = l.dx.i32(1);

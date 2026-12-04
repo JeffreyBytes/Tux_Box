@@ -1082,21 +1082,14 @@ impl Lowering<'_, '_> {
                         Defined::Word
                             | Defined::WaveUniform
                             | Defined::BufferCount
-                            | Defined::HeapDescriptor(1 | 2 | 3)
-                            | Defined::Descriptor(1 | 2 | 3)
-                            | Defined::VertexPredicate { .. }
-                            | Defined::VertexExec(_),
+                            | Defined::HeapDescriptor(1..=3)
+                            | Defined::Descriptor(1..=3),
                     )
                 )
         {
             return Ok(());
         }
-        if matches!(op, Opnd::VccLo)
-            && matches!(
-                initialized.get(&Reg::VccLo),
-                Some(Defined::Word | Defined::VertexPredicate { .. } | Defined::VertexExec(_))
-            )
-        {
+        if matches!(op, Opnd::VccLo) && matches!(initialized.get(&Reg::VccLo), Some(Defined::Word)) {
             return Ok(());
         }
         Err(format!("direct: unbound raster operand {op:?} at {:#x}", self.em.insns[self.current].offset))

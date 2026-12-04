@@ -28,6 +28,23 @@ pub(super) fn selected_pair(defined: &BTreeMap<Reg, Defined>, low: u8) -> Option
     }
 }
 
+pub(super) fn uniform_source(op: &Opnd, defined: &BTreeMap<Reg, Defined>) -> bool {
+    match op {
+        Opnd::Vgpr(n) => defined.get(&Reg::V(*n)) == Some(&Defined::WaveUniform),
+        Opnd::Sgpr(n) => matches!(defined.get(&Reg::S(*n)), Some(Defined::Word | Defined::BufferCount)),
+        Opnd::Literal(_) | Opnd::ConstF32(_) | Opnd::ConstInt(_) => true,
+        Opnd::VccLo
+        | Opnd::VccHi
+        | Opnd::ExecLo
+        | Opnd::ExecHi
+        | Opnd::M0
+        | Opnd::Scc
+        | Opnd::Null
+        | Opnd::Raw(_)
+        | Opnd::Temp(_) => false,
+    }
+}
+
 impl Lowering<'_, '_> {
     /// This invocation's EXEC bit is still the launch constant. Mesh lowering
     /// admits a path only while all 64 lanes of its guest wave execute it.
@@ -39,22 +56,8 @@ impl Lowering<'_, '_> {
     /// Whether a completed VGPR write left the same word in every lane of the
     /// guest wave. `defined` still describes the operands before the write.
     pub(super) fn mesh_uniform_write(&mut self, block: usize, ins: &Insn, defined: &BTreeMap<Reg, Defined>) -> bool {
-        let uniform = |op: &Opnd| match op {
-            Opnd::Vgpr(n) => defined.get(&Reg::V(*n)) == Some(&Defined::WaveUniform),
-            Opnd::Sgpr(n) => matches!(defined.get(&Reg::S(*n)), Some(Defined::Word | Defined::BufferCount)),
-            Opnd::Literal(_) | Opnd::ConstF32(_) | Opnd::ConstInt(_) => true,
-            Opnd::VccLo
-            | Opnd::VccHi
-            | Opnd::ExecLo
-            | Opnd::ExecHi
-            | Opnd::M0
-            | Opnd::Scc
-            | Opnd::Null
-            | Opnd::Raw(_)
-            | Opnd::Temp(_) => false,
-        };
         matches!(ins.dst.as_slice(), [Opnd::Vgpr(_)])
-            && uniform_alu_sources(ins).is_some_and(|mut sources| sources.all(uniform))
+            && uniform_alu_sources(ins).is_some_and(|mut sources| sources.all(|op| uniform_source(op, defined)))
             && self.full_mesh_wave(block)
     }
 

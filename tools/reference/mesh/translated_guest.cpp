@@ -171,13 +171,16 @@ int main() {
                                  "plain-128", "swizzle-128", "plain-0", "swizzle-0",
                                  "plain-129", "swizzle-129", "bad-index", "half-3", "half-67", "half-128",
                                  "loop-3", "loop-67", "loop-128", "lds-128", "own-3", "wide-128", "widest-128",
-                                 "bound-3", "bound-raw-3", "bound-constants-3", "clip-attributes-3", "scratch-3", "branch-3", "branch-67", "bound-first-3"}) {
+                                 "bound-3", "bound-raw-3", "bound-constants-3", "clip-attributes-3", "scratch-3", "branch-3", "branch-67", "bound-first-3",
+                                 "bound-first-varying-67", "count-scc0-3", "count-scc1-67", "guard-first-3", "guard-first-67"}) {
             const std::string id(name);
             const bool draw = id != "bad-index" && id.find("-0") == std::string::npos
                 && id.find("-129") == std::string::npos && id != "bound-raw-3" && id != "bound-constants-3";
             run(name, draw, false, file);
             run(name, draw, true, file);
-            if (id.rfind("plain-", 0) == 0 || id == "bad-index" || id == "clip-attributes-3" || id == "scratch-3" || id.rfind("branch-", 0) == 0 || id == "wide-128" || id == "widest-128" || id.rfind("bound-", 0) == 0) {
+            if (id.rfind("plain-", 0) == 0 || id == "bad-index" || id == "clip-attributes-3" || id == "scratch-3"
+                || id.rfind("branch-", 0) == 0 || id.rfind("count-", 0) == 0 || id.rfind("guard-first-", 0) == 0
+                || id == "wide-128" || id == "widest-128" || id.rfind("bound-", 0) == 0) {
                 const auto direct = "direct-" + id;
                 run(direct.c_str(), draw, false, file);
                 run(direct.c_str(), draw, true, file);

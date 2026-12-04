@@ -385,9 +385,9 @@ class DirectRaster(unittest.TestCase):
         }
         with TemporaryDirectory() as work:
             source = Path(work) / "input.dxbc"
-            output = Path(work) / "output.dxil"
             for name, args in cases.items():
                 with self.subTest(name=name):
+                    output = Path(work) / (name + ".dxil")
                     source.write_bytes(raw_vertex_program(**args))
                     result = subprocess.run([compiler, source, "--dxil-out", output], capture_output=True, text=True)
                     self.assertNotEqual(result.returncode, 0, result.stderr)

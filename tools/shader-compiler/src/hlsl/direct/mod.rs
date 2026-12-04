@@ -235,8 +235,6 @@ struct Lowering<'e, 'a> {
     unmasked_pixel_output: bool,
     /// The instruction being lowered (`Emitter::cur_idx`).
     current: usize,
-    /// Publication generation for mesh first-lane broadcasts through LDS.
-    mesh_broadcast_gen: u32,
     /// Publication generation for mesh wave-wide VCC votes through LDS.
     mesh_vote_gen: u32,
     /// Group thread index for a mesh program (`flattenedThreadIdInGroup`).
@@ -324,7 +322,6 @@ impl<'e, 'a> Lowering<'e, 'a> {
             nonuniform: BTreeSet::new(),
             unmasked_pixel_output: false,
             current: 0,
-            mesh_broadcast_gen: 0,
             mesh_vote_gen: 0,
             mesh_lane: None,
             swizzle: None,

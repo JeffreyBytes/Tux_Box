@@ -388,29 +388,8 @@ impl Lowering<'_, '_> {
         block
     }
 
-    /// First active lane of this 64-lane guest wave, published through LDS.
-    /// Empty waves skip the region, so a workgroup barrier would hang; the
-    /// writer is lane 0 of a nonempty prefix EXEC, and the others wait for
-    /// a seq_cst flag. `gen` distinguishes successive broadcasts.
-    pub(super) fn mesh_first_lane(
-        &mut self,
-        block: usize,
-        lane: Value,
-        value: Value,
-    ) -> Result<(usize, Value), String> {
-        let six = self.dx.i32(6);
-        let wave = self.bin(block, BinOp::LShr, lane, six);
-        let mask = self.dx.i32(63);
-        let in_wave = self.bin(block, BinOp::And, lane, mask);
-        let zero = self.dx.i32(0);
-        let is_first = self.compare(block, Predicate::Eq, in_wave, zero);
-        let active = self.active(block);
-        let write = self.both(block, is_first, active);
-        self.mesh_broadcast(block, wave, value, write)
-    }
-
-    /// VGPR of guest lane `index` in this 64-lane wave. `v_readlane` ignores
-    /// EXEC of the source lane, so the named lane always publishes.
+    /// Broadcast one lane per guest wave. All group threads must reach both
+    /// barriers so readers finish before the next broadcast reuses the slots.
     pub(super) fn mesh_read_lane(
         &mut self,
         block: usize,
@@ -424,53 +403,21 @@ impl Lowering<'_, '_> {
         let in_wave = self.bin(block, BinOp::And, lane, mask);
         let want = self.bin(block, BinOp::And, index, mask);
         let write = self.compare(block, Predicate::Eq, in_wave, want);
-        self.mesh_broadcast(block, wave, value, write)
-    }
-
-    fn mesh_broadcast(
-        &mut self,
-        mut block: usize,
-        wave: Value,
-        value: Value,
-        write: Value,
-    ) -> Result<(usize, Value), String> {
-        self.mesh_broadcast_gen = self.mesh_broadcast_gen.checked_add(1).ok_or("direct: mesh first-lane overflow")?;
-        let published = self.dx.i32(self.mesh_broadcast_gen);
-        let zero = self.dx.i32(0);
-        let two = self.dx.i32(2);
-        let flag_index = self.bin(block, BinOp::Add, wave, two);
-        block = self.when(block, write, |l, b| {
+        let block = self.when(block, write, |l, b| {
             let at = l.lds_word(b, wave);
-            let flag = l.lds_word(b, flag_index);
-            l.body.push(b, Instruction::AtomicRmw(0, at, value), Some(l.dx.t.i32));
-            l.body.push(b, Instruction::AtomicRmw(0, flag, published), Some(l.dx.t.i32));
+            l.body.push(b, Instruction::Store(at, value, 3), Some(l.dx.t.void));
             Ok(b)
         })?;
-        let header = self.body.add_block();
-        let spin = self.body.add_block();
-        let done = self.body.add_block();
-        let to = |b: usize| u32::try_from(b).expect("few blocks");
-        self.body.push(block, Instruction::Branch(to(header)), None);
-        self.body.add_edge(block, header);
-        self.body.add_edge(spin, header);
-        self.body.seal(header);
-        let flag = self.lds_word(header, flag_index);
-        let seen = self.body.push(header, Instruction::AtomicRmw(1, flag, zero), Some(self.dx.t.i32));
-        let ready = self.compare(header, Predicate::Eq, seen, published);
-        self.body.push(header, Instruction::CondBranch(ready, to(done), to(spin)), None);
-        self.body.add_edge(header, done);
-        self.body.add_edge(header, spin);
-        self.body.seal(spin);
-        self.body.push(spin, Instruction::Branch(to(header)), None);
-        self.body.seal(done);
-        let at = self.lds_word(done, wave);
-        let loaded = self.body.push(done, Instruction::AtomicRmw(1, at, zero), Some(self.dx.t.i32));
-        Ok((done, loaded))
+        self.barrier(block);
+        let at = self.lds_word(block, wave);
+        let loaded = self.body.push(block, Instruction::Load(self.dx.t.i32, at, 3), Some(self.dx.t.i32));
+        self.barrier(block);
+        Ok((block, loaded))
     }
 
     /// Whether any lane of this 64-lane guest wave holds a nonzero `bit`.
     /// Empty waves skip the region, so a workgroup barrier would hang; lane 0
-    /// clears the slots and the 64 arrivals spin on an add, as first-lane does.
+    /// clears the slots and the 64 arrivals spin on an add.
     pub(super) fn mesh_wave_any(&mut self, block: usize, lane: Value, bit: Value) -> Result<(usize, Value), String> {
         self.mesh_wave_reduce(block, lane, bit, false)
     }

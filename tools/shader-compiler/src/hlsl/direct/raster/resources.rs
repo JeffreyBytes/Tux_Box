@@ -261,15 +261,15 @@ pub(super) fn lower(
                 ins.mnemonic, ins.offset
             ));
         };
-        let dim = match view {
-            Res::Tex(_, d @ (1 | 5)) | Res::Uav(_, d @ 1) | Res::HeapTexture(_, d @ 1) => *d,
-            Res::Tex(_, d @ (0 | 2)) | Res::HeapTexture(_, d @ (0 | 2 | 5)) if mesh => *d,
-            _ => {
-                return Err(format!(
-                    "direct: unsupported raster texture binding for {} at {:#x}",
-                    ins.mnemonic, ins.offset
-                ));
-            }
+        let dim = if let Res::Tex(_, d @ (1 | 5)) | Res::Uav(_, d @ 1) | Res::HeapTexture(_, d @ 1) = *view {
+            d
+        } else if mesh && let Res::Tex(_, d @ (0 | 2)) | Res::HeapTexture(_, d @ (0 | 2 | 5)) = *view {
+            d
+        } else {
+            return Err(format!(
+                "direct: unsupported raster texture binding for {} at {:#x}",
+                ins.mnemonic, ins.offset
+            ));
         };
         if matches!(view, Res::HeapTexture(..)) && !matches!(l.em.ex.stage, crate::Stage::Pixel | crate::Stage::Mesh) {
             return Err("direct: raster heap texel loads require the pixel descriptor ABI".into());

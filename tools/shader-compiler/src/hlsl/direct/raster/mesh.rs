@@ -158,6 +158,7 @@ pub(in crate::hlsl) fn lower_mesh(ex: &ShaderExtract, insns: Vec<Insn>) -> Resul
     let waterfall_skip = crate::hlsl::mesh_min_waterfall::waterfall_skip(&em.insns);
     let latches = mesh_loop::latches(&em.insns);
     let mut active_loop = None;
+    let mut guarded_first_lane = None;
     let mut instructions = em.insns.iter().enumerate();
     while let Some((i, ins)) = instructions.next() {
         l.current = i;
@@ -236,10 +237,26 @@ pub(in crate::hlsl) fn lower_mesh(ex: &ShaderExtract, insns: Vec<Insn>) -> Resul
             state.defined.remove(&Reg::Scc);
         }
         if ins.enc == Enc::Sopc && ins.mnemonic.starts_with("s_cmp_") && ins.mnemonic.ends_with("32") {
-            for src in &ins.src {
-                l.check_raster_operand(src, &state.defined)?;
-            }
-            l.sopc(ins, block)?;
+            let mut word = |op: &Opnd| {
+                if let Opnd::Sgpr(n) = *op
+                    && matches!(state.defined.get(&Reg::S(n)), Some(Defined::VertexExec(_)))
+                {
+                    // A constant EXEC bit describes the entire saved word.
+                    let bit = l.body.read(Reg::S(n), block);
+                    return match l.known(bit) {
+                        Some(1) => Ok(l.dx.i32(u32::MAX)),
+                        Some(0) => Ok(l.dx.i32(0)),
+                        _ => Err(format!("direct: mesh comparison needs a uniform saved EXEC at {:#x}", ins.offset)),
+                    };
+                }
+                l.check_raster_operand(op, &state.defined)?;
+                l.read(block, op)
+            };
+            let a = word(&ins.src[0])?;
+            let b = word(&ins.src[1])?;
+            let yes = l.int_compare(block, &ins.mnemonic, a, b)?;
+            let flag = l.zext(block, yes);
+            l.body.write(Reg::Scc, block, flag);
             state.defined.insert(Reg::Scc, Defined::Word);
             continue;
         }
@@ -265,6 +282,22 @@ pub(in crate::hlsl) fn lower_mesh(ex: &ShaderExtract, insns: Vec<Insn>) -> Resul
             l.check_raster_operand(&Opnd::Sgpr(count), &state.defined)?;
             l.check_raster_operand(&exports.lane_index, &state.defined)?;
             l.instruction(i, block)?;
+            // Nonempty vertex-count masks always contain lane zero. Exchange its
+            // value while every wave is here, before the branch skips empty waves.
+            if forward.next().is_none()
+                && active_loop.is_none()
+                && let [skip, read, ..] = &em.insns[i + 1..]
+                && skip.mnemonic == "s_cbranch_execz"
+                && skip.aux.imm > 0
+                && read.mnemonic == "v_readfirstlane_b32"
+                && let [Opnd::Vgpr(src)] = read.src.as_slice()
+                && state.defined.get(&Reg::V(*src)) == Some(&Defined::Word)
+            {
+                let value = l.body.read(Reg::V(*src), block);
+                let (next, broadcast) = l.mesh_read_lane(block, lane, value, zero)?;
+                block = next;
+                guarded_first_lane = Some((i + 2, broadcast));
+            }
             state.mesh_count = Some(count);
             continue;
         }
@@ -301,16 +334,8 @@ pub(in crate::hlsl) fn lower_mesh(ex: &ShaderExtract, insns: Vec<Insn>) -> Resul
                 };
                 l.check_raster_operand(a, &state.defined)?;
                 l.check_raster_operand(b, &state.defined)?;
-                let uniform_src = |op: &Opnd| match op {
-                    Opnd::Vgpr(n) => state.defined.get(&Reg::V(*n)) == Some(&Defined::WaveUniform),
-                    Opnd::Sgpr(n) => {
-                        matches!(state.defined.get(&Reg::S(*n)), Some(Defined::Word | Defined::BufferCount))
-                    }
-                    Opnd::Literal(_) | Opnd::ConstF32(_) | Opnd::ConstInt(_) => true,
-                    _ => false,
-                };
                 l.instruction(i, block)?;
-                let uniform = uniform_src(a) && uniform_src(b);
+                let uniform = [a, b].into_iter().all(|op| wave_select::uniform_source(op, &state.defined));
                 state.defined.insert(l.reg(&ins.dst[0])?, Defined::VertexPredicate { word: 0, uniform });
                 if let Some(n) = pair {
                     state.defined.insert(Reg::S(n + 1), Defined::VertexPredicate { word: 1, uniform });
@@ -355,17 +380,18 @@ pub(in crate::hlsl) fn lower_mesh(ex: &ShaderExtract, insns: Vec<Insn>) -> Resul
                 continue;
             }
             ("s_and_saveexec_b64", [Opnd::Sgpr(dst @ 0..=104)], [src]) if dst.is_multiple_of(2) => {
-                let mask = match *src {
-                    Opnd::VccLo
-                        if matches!(defined.get(&Reg::VccLo), Some(Defined::VertexPredicate { word: 0, .. })) =>
-                    {
-                        l.body.read(Reg::VccLo, block)
-                    }
-                    Opnd::Sgpr(n) if super::wave_select::selected_pair(defined, n).is_some() => {
-                        l.body.read(Reg::S(n), block)
-                    }
-                    _ => return Err(format!("direct: mesh SAVEEXEC needs a wave mask at {:#x}", ins.offset)),
+                let mask_reg = if *src == Opnd::VccLo
+                    && matches!(defined.get(&Reg::VccLo), Some(Defined::VertexPredicate { word: 0, .. }))
+                {
+                    Reg::VccLo
+                } else if let Opnd::Sgpr(n) = *src
+                    && wave_select::selected_pair(defined, n).is_some()
+                {
+                    Reg::S(n)
+                } else {
+                    return Err(format!("direct: mesh SAVEEXEC needs a wave mask at {:#x}", ins.offset));
                 };
+                let mask = l.body.read(mask_reg, block);
                 let exec = l.body.read(Reg::ExecLo, block);
                 for k in 0..2u8 {
                     let r = *dst + k;
@@ -413,8 +439,16 @@ pub(in crate::hlsl) fn lower_mesh(ex: &ShaderExtract, insns: Vec<Insn>) -> Resul
                 if matches!(defined.get(&Reg::V(*src)), Some(Defined::WaveUniform | Defined::Word)) =>
             {
                 let mut value = l.body.read(Reg::V(*src), block);
-                if defined.get(&Reg::V(*src)) != Some(&Defined::WaveUniform) && !waterfall_own.contains(&i) {
-                    let (next, broadcast) = l.mesh_first_lane(block, lane, value)?;
+                if let Some((_, broadcast)) = guarded_first_lane.take_if(|(at, _)| *at == i) {
+                    value = broadcast;
+                } else if defined.get(&Reg::V(*src)) != Some(&Defined::WaveUniform) && !waterfall_own.contains(&i) {
+                    if forward.next().is_some() || active_loop.is_some() || !l.full_mesh_wave(block) {
+                        return Err(format!(
+                            "direct: varying mesh v_readfirstlane_b32 needs a converged full wave at {:#x}",
+                            ins.offset
+                        ));
+                    }
+                    let (next, broadcast) = l.mesh_read_lane(block, lane, value, zero)?;
                     block = next;
                     value = broadcast;
                 }
@@ -447,6 +481,13 @@ pub(in crate::hlsl) fn lower_mesh(ex: &ShaderExtract, insns: Vec<Insn>) -> Resul
                 let picked = if defined.get(&Reg::V(*src)) == Some(&Defined::WaveUniform) {
                     value
                 } else {
+                    if forward.next().is_some() || active_loop.is_some() || !wave_select::uniform_source(index, defined)
+                    {
+                        return Err(format!(
+                            "direct: varying mesh v_readlane_b32 needs a converged group and uniform index at {:#x}",
+                            ins.offset
+                        ));
+                    }
                     let want = l.read(block, index)?;
                     let (next, broadcast) = l.mesh_read_lane(block, lane, value, want)?;
                     block = next;
@@ -466,7 +507,18 @@ pub(in crate::hlsl) fn lower_mesh(ex: &ShaderExtract, insns: Vec<Insn>) -> Resul
                         Some(&Defined::VertexExec(word)) => Some((Reg::S(n), word)),
                         _ => None,
                     },
-                    _ => None,
+                    Opnd::Vgpr(_)
+                    | Opnd::VccHi
+                    | Opnd::ExecLo
+                    | Opnd::ExecHi
+                    | Opnd::M0
+                    | Opnd::Scc
+                    | Opnd::Null
+                    | Opnd::ConstInt(_)
+                    | Opnd::ConstF32(_)
+                    | Opnd::Literal(_)
+                    | Opnd::Raw(_)
+                    | Opnd::Temp(_) => None,
                 };
                 if let Some((reg, word)) = mask_src {
                     if op.ends_with("_b64")

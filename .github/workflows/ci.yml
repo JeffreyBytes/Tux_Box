@@ -134,6 +134,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ". -> build/cargo"
+      - name: Install the assembler for synthetic RDNA2 mesh tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y llvm
+          llvm-mc --version
       - name: Microsoft DXC for Linux
         env:
           GH_TOKEN: ${{ github.token }}

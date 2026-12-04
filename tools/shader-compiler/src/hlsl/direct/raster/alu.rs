@@ -155,7 +155,7 @@ impl Lowering<'_, '_> {
         // source select and destination insert; the conversion itself is the
         // ordinary `v_cvt_f16_f32` path.
         let half_pack = m == "v_cvt_f16_f32"
-            && ins.aux.sdwa.is_some_and(|sd| matches!((sd >> 8) & 7, 4 | 5 | 6) && (sd >> 16) & 7 == 6);
+            && ins.aux.sdwa.is_some_and(|sd| matches!((sd >> 8) & 7, 4..=6) && (sd >> 16) & 7 == 6);
         if !(float || compare || ordinary)
             || ins.aux.sdwa.is_some() && !(word_conversion || full_word_sdwa || half_pack)
         {
