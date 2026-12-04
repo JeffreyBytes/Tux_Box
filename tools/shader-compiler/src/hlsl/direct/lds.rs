@@ -378,11 +378,25 @@ impl Lowering<'_, '_> {
         self.when(block, active, then)
     }
 
-    /// `s_barrier`: `GroupMemoryBarrierWithGroupSync`.
+    /// `s_barrier`: `GroupMemoryBarrierWithGroupSync`, or
+    /// `AllMemoryBarrierWithGroupSync` when the program's UAV accesses may
+    /// conflict (`Emitter::fences_uavs_at_barriers`).
+    pub(super) fn guest_barrier(&mut self, block: usize) -> usize {
+        // SyncThreadGroup | UAVFenceGlobal | TGSMFence, as DXC emits it.
+        let mode = if self.em.fences_uavs_at_barriers() { 11 } else { 9 };
+        self.barrier_with(block, mode)
+    }
+
+    /// A barrier over group memory (`GroupMemoryBarrierWithGroupSync`): the
+    /// guest's LDS waits and the lowering's own exchanges through LDS.
     pub(super) fn barrier(&mut self, block: usize) -> usize {
+        self.barrier_with(block, 9)
+    }
+
+    fn barrier_with(&mut self, block: usize, mode: u32) -> usize {
         let (void, i32) = (self.dx.t.void, self.dx.t.i32);
         let f = self.dx.op("dx.op.barrier", void, &[i32], &[Attr::NoDuplicate, Attr::NoUnwind]);
-        let mode = self.dx.i32(9);
+        let mode = self.dx.i32(mode);
         let call = self.dx.call(f, 80, &[mode]);
         self.body.push(block, call, Some(void));
         block

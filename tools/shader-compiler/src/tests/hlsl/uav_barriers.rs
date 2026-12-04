@@ -70,6 +70,39 @@ fn both_forms(ex: &ShaderExtract) -> [String; 2] {
     [native, paired]
 }
 
+/// Mode 11 is SyncThreadGroup | UAVFenceGlobal | TGSMFence, which DXC emits for
+/// AllMemoryBarrierWithGroupSync; mode 9 is SyncThreadGroup | TGSMFence, for
+/// GroupMemoryBarrierWithGroupSync.
+const DEVICE: u32 = 11;
+const GROUP: u32 = 9;
+
+/// Checks that every barrier of the direct translation (`--dxil-out`), as for
+/// any host and as for a wave32 host, has `mode`. The modes are read back with
+/// the DXC that `DXC` names; without one this checks nothing.
+fn direct_barriers(ex: &ShaderExtract, mode: u32) {
+    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let Some(dxc) = std::env::var_os("DXC") else { return };
+    // Tests run in parallel in one process: each call has its own folder.
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("tuxbox_uav_barriers_{}_{call}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for wave32_host in [false, true] {
+        let bytes = crate::hlsl::translate_compute_dxil(ex, wave32_host).unwrap().bytes;
+        let path = dir.join(format!("wave32_{wave32_host}.dxil"));
+        std::fs::write(&path, bytes).unwrap();
+        let out = std::process::Command::new(&dxc).arg("-dumpbin").arg(&path).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{}{text}", String::from_utf8_lossy(&out.stderr));
+        let modes: Vec<u32> = text
+            .lines()
+            .filter_map(|line| line.split("@dx.op.barrier(i32 80, i32 ").nth(1))
+            .map(|rest| rest.split(')').next().unwrap().parse().unwrap())
+            .collect();
+        assert!(!modes.is_empty() && modes.iter().all(|&m| m == mode), "wave32_host {wave32_host}: {modes:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_barrier_between_reads_and_writes_of_one_uav_orders_device_memory() {
     // Each thread reads its word, then overwrites its neighbor's. The guest's
@@ -82,11 +115,13 @@ fn a_barrier_between_reads_and_writes_of_one_uav_orders_device_memory() {
         assert!(hlsl.contains("AllMemoryBarrierWithGroupSync();"), "{hlsl}");
         assert!(!hlsl.contains("GroupMemoryBarrierWithGroupSync();"), "{hlsl}");
     }
+    direct_barriers(&ex, DEVICE);
     // An atomic writes the UAV as well.
     let ex = program(&[&TABLE, &[OFFSET, WAIT_LGKM], &LOAD, &[WAIT_VM, BARRIER, NEIGHBOR], &ATOMIC]);
     for hlsl in both_forms(&ex) {
         assert!(hlsl.contains("AllMemoryBarrierWithGroupSync();"), "{hlsl}");
     }
+    direct_barriers(&ex, DEVICE);
 }
 
 #[test]
@@ -97,6 +132,7 @@ fn a_barrier_over_group_memory_alone_stays_a_group_barrier() {
         assert!(hlsl.contains("GroupMemoryBarrierWithGroupSync();"), "{hlsl}");
         assert!(!hlsl.contains("AllMemoryBarrierWithGroupSync();"), "{hlsl}");
     }
+    direct_barriers(&ex, GROUP);
 }
 
 #[test]
@@ -108,6 +144,7 @@ fn a_scalar_load_of_the_uav_counts_as_a_read() {
         assert!(hlsl.contains("AllMemoryBarrierWithGroupSync();"), "{hlsl}");
         assert!(!hlsl.contains("GroupMemoryBarrierWithGroupSync();"), "{hlsl}");
     }
+    direct_barriers(&ex, DEVICE);
 }
 
 #[test]
@@ -119,6 +156,7 @@ fn an_atomic_after_a_store_reads_the_stored_words() {
         assert!(hlsl.contains("AllMemoryBarrierWithGroupSync();"), "{hlsl}");
         assert!(!hlsl.contains("GroupMemoryBarrierWithGroupSync();"), "{hlsl}");
     }
+    direct_barriers(&ex, DEVICE);
 }
 
 #[test]
@@ -137,6 +175,7 @@ fn a_uav_selected_at_run_time_counts_for_every_candidate() {
         assert!(hlsl.contains("AllMemoryBarrierWithGroupSync();"), "{hlsl}");
         assert!(!hlsl.contains("GroupMemoryBarrierWithGroupSync();"), "{hlsl}");
     }
+    direct_barriers(&ex, DEVICE);
 }
 
 #[test]
@@ -155,6 +194,7 @@ fn two_uav_registers_may_view_one_buffer() {
         assert!(hlsl.contains("AllMemoryBarrierWithGroupSync();"), "{hlsl}");
         assert!(!hlsl.contains("GroupMemoryBarrierWithGroupSync();"), "{hlsl}");
     }
+    direct_barriers(&ex, DEVICE);
 }
 
 #[test]
@@ -166,6 +206,7 @@ fn atomics_alone_keep_the_group_barrier() {
         assert!(hlsl.contains("GroupMemoryBarrierWithGroupSync();"), "{hlsl}");
         assert!(!hlsl.contains("AllMemoryBarrierWithGroupSync();"), "{hlsl}");
     }
+    direct_barriers(&ex, GROUP);
 }
 
 #[test]
@@ -180,6 +221,7 @@ fn an_exchange_and_an_add_do_not_commute() {
         assert!(hlsl.contains("AllMemoryBarrierWithGroupSync();"), "{hlsl}");
         assert!(!hlsl.contains("GroupMemoryBarrierWithGroupSync();"), "{hlsl}");
     }
+    direct_barriers(&ex, DEVICE);
 }
 
 #[test]
@@ -191,6 +233,7 @@ fn stores_on_both_sides_of_a_barrier_are_ordered() {
         assert!(hlsl.contains("AllMemoryBarrierWithGroupSync();"), "{hlsl}");
         assert!(!hlsl.contains("GroupMemoryBarrierWithGroupSync();"), "{hlsl}");
     }
+    direct_barriers(&ex, DEVICE);
 }
 
 #[test]
@@ -203,6 +246,7 @@ fn one_store_in_a_loop_meets_itself_across_the_barrier() {
         assert!(hlsl.contains("AllMemoryBarrierWithGroupSync();"), "{hlsl}");
         assert!(!hlsl.contains("GroupMemoryBarrierWithGroupSync();"), "{hlsl}");
     }
+    direct_barriers(&ex, DEVICE);
 }
 
 #[test]
@@ -215,6 +259,7 @@ fn a_returning_atomic_reads_what_earlier_atomics_added() {
         assert!(hlsl.contains("AllMemoryBarrierWithGroupSync();"), "{hlsl}");
         assert!(!hlsl.contains("GroupMemoryBarrierWithGroupSync();"), "{hlsl}");
     }
+    direct_barriers(&ex, DEVICE);
 }
 
 /// s4 = s4 << 5; then per access: s[16:23] = heap[s4 + offset]; an image op through s[16:23].
@@ -255,13 +300,16 @@ fn device_fence(ex: &ShaderExtract) {
     assert!(hlsl.contains("ResourceDescriptorHeap["), "{hlsl}");
     assert!(hlsl.contains("AllMemoryBarrierWithGroupSync();"), "{hlsl}");
     assert!(!hlsl.contains("GroupMemoryBarrierWithGroupSync();"), "{hlsl}");
+    direct_barriers(ex, DEVICE);
 }
 
 #[test]
 fn a_heap_entry_reloaded_into_the_same_registers_is_one_uav() {
-    let hlsl = translate(&heap_program(0, 0)).unwrap().hlsl;
+    let ex = heap_program(0, 0);
+    let hlsl = translate(&ex).unwrap().hlsl;
     assert!(hlsl.contains("ResourceDescriptorHeap["), "{hlsl}");
     assert!(hlsl.contains("AllMemoryBarrierWithGroupSync();"), "{hlsl}");
+    direct_barriers(&ex, DEVICE);
 }
 
 #[test]

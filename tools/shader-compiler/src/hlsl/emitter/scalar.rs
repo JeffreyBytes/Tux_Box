@@ -25,7 +25,7 @@ impl<'a> Emitter<'a> {
             Enc::Sopp if ins.op == 0x10 => self.emit_sendmsg(ins),
             Enc::Sopp if ins.op == 0x0a && self.group_lds() => {
                 if self.packed.as_ref().is_some_and(|p| p.device_sync_barriers.contains(&idx))
-                    || *self.uav_barriers.get_or_init(|| self.uav_accesses_conflict())
+                    || self.fences_uavs_at_barriers()
                 {
                     self.line("AllMemoryBarrierWithGroupSync();");
                 } else {
@@ -99,6 +99,12 @@ impl<'a> Emitter<'a> {
             | Enc::Exp
             | Enc::Unknown => Err("unsupported encoding".into()),
         }
+    }
+
+    /// Whether group barriers must fence device memory as well
+    /// (`uav_accesses_conflict`), worked out at the first barrier.
+    pub(in crate::hlsl) fn fences_uavs_at_barriers(&self) -> bool {
+        *self.uav_barriers.get_or_init(|| self.uav_accesses_conflict())
     }
 
     /// Whether two of the program's UAV accesses may conflict across a group
