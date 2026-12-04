@@ -43,19 +43,16 @@ pub(super) fn chosen(
     if table.index_map.is_none() {
         return Ok(Some(table));
     }
-    let root = original.payload();
     let stages = [
         (Some(mesh), shader_cache::Stage::Mesh, "mesh"),
         (amplification, shader_cache::Stage::Amplification, "amplification"),
     ];
     // The first stage with no translation that reads what `table` holds.
     let unread = |table: &ComputeTable| {
-        let gains = root_gains(table);
+        let root = shader_cache::MeshStageRoot::Reflected(table.layout.payload());
         stages
             .iter()
-            .find(|(code, stage, _)| {
-                code.is_some_and(|code| shader_cache::mesh_stage(code, *stage, Some(root), gains).is_err())
-            })
+            .find(|(code, stage, _)| code.is_some_and(|code| shader_cache::mesh_stage(code, *stage, root).is_err()))
             .map(|(_, _, name)| *name)
             .or_else(|| {
                 pixel
@@ -64,8 +61,9 @@ pub(super) fn chosen(
             })
     };
     let Some(mut stage) = unread(&table) else { return Ok(Some(table)) };
-    if stages.iter().any(|(code, _, _)| code.is_some_and(|code| shader_cache::mesh_refused_for_strides(code, root)))
-        && let Some(strided) = reflected(device, original, mesh, pixel, node, &[], MeshRoot::Strided)?
+    if stages.iter().any(|(code, _, _)| {
+        code.is_some_and(|code| shader_cache::mesh_refused_for_strides(code, table.layout.payload()))
+    }) && let Some(strided) = reflected(device, original, mesh, pixel, node, &[], MeshRoot::Strided)?
         && strided.heap_strides.is_some()
     {
         match unread(&strided) {

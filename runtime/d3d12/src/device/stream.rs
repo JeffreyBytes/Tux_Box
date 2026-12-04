@@ -126,8 +126,6 @@ pub(super) unsafe fn create(
     let mut guest_root = None;
     // Where a replay has to put the addresses this stream holds.
     let mut graphics_root = None;
-    // The title's root itself, to tell a reflected root from the title's by payload.
-    let mut title_root = None;
     // The root a raster pipeline really uses when it is not the title's: a
     // reflected table root replaces it in the stream, and a record must keep
     // that one, or its replay asks for resources the root does not carry.
@@ -162,7 +160,6 @@ pub(super) unsafe fn create(
                     unsafe { compute::root_proxy(handle.read(), identity(device).as_raw()) }?;
                 root_record = Some(handle);
                 graphics_root = root.map(|p| (p.state.serialized(), at + offset));
-                title_root = root.map(|p| &p.state);
                 guest_root = root.map(|p| &p.state);
                 // The guest keeps its root (and therefore this native interface)
                 // alive until CreatePipelineState returns.
@@ -296,27 +293,6 @@ pub(super) unsafe fn create(
         unsafe { field.write(table.native.as_raw()) };
         pipeline.raster_table = Some(table);
     }
-    // A table with the resource index map, or the stride table too, has every
-    // stage translated on a root that holds them (`mesh_table::chosen`).
-    let mapped = pipeline.raster_table.as_deref().map_or(shader_cache::MeshRoot::Title, super::mesh_table::root_gains);
-    for (index, stage) in [(6, shader_cache::Stage::Amplification), (7, shader_cache::Stage::Mesh)] {
-        let Some((code, _)) = original[index] else { continue };
-        let compiled = shader_cache::mesh_stage(code, stage, guest_root.map(|root| root.payload()), mapped);
-        if compiled.is_err()
-            && let Some(root) = guest_root
-        {
-            super::compute_table::capture_stage_root(code, root);
-        }
-        if let Some(compiled) = compiled? {
-            let field = fields[index].ok_or(E_INVALIDARG)?;
-            // SAFETY: `field` comes from `fields`, which point at shader fields inside the live, writable
-            // `storage`.
-            unsafe { field.write(rectangle::bytecode(&compiled)) };
-            original[index] = Some((code, Some(stages.len())));
-            stages.push(compiled);
-        }
-    }
-
     let guest_pixel = original[1].map(|(pixel, _)| pixel);
     pipeline.draw_trace = crate::diagnostics::RasterDraw::trace(
         original[0].map(|(vertex, _)| vertex),
@@ -369,6 +345,30 @@ pub(super) unsafe fn create(
         unsafe { field.write(extended.native.as_raw()) };
         pipeline.raster_table = Some(extended);
         rooted[1] = Some(variant);
+    }
+    let mut mesh_sources = [None, None];
+    let mesh_root = pipeline
+        .raster_table
+        .as_deref()
+        .map_or(shader_cache::MeshStageRoot::Guest(guest_root.map(|root| root.payload())), |table| {
+            shader_cache::MeshStageRoot::Reflected(table.layout.payload())
+        });
+    for (index, stage) in [(6, shader_cache::Stage::Amplification), (7, shader_cache::Stage::Mesh)] {
+        let Some((code, _)) = original[index] else { continue };
+        let compiled = shader_cache::mesh_stage(code, stage, mesh_root);
+        if compiled.is_err()
+            && let Some(root) = pipeline.raster_table.as_ref().map(|table| &table.layout).or(guest_root)
+        {
+            super::compute_table::capture_stage_root(code, root);
+        }
+        if let Some(compiled) = compiled? {
+            let field = fields[index].ok_or(E_INVALIDARG)?;
+            // SAFETY: the field is in the live stream and stages owns the bytecode through creation.
+            unsafe { field.write(rectangle::bytecode(&compiled.code)) };
+            original[index] = Some((code, Some(stages.len())));
+            stages.push(compiled.code);
+            mesh_sources[index - 6] = Some(compiled.source);
+        }
     }
     // A mesh pipeline's pixel stage that kept its root-less translation does not
     // write the heap write bitmap its table appends. Its draws count the whole
@@ -529,13 +529,6 @@ pub(super) unsafe fn create(
         };
         // A native root table can combine descriptors from both raster stages.
         if let Some(root) = root {
-            // Compared like `CompiledRoot::matches`, by payload: the container
-            // around it (hash, chunk order) can differ for the same root, as
-            // the unchanged-root fallback above shows, and then the title's
-            // bytes are kept. Recording the native bytes there would be harmless.
-            if title_root.is_some_and(|title| title.payload() != root.payload()) {
-                used_root = Some(root.serialized().to_vec());
-            }
             for (i, source) in [Some(vertex), pixel].into_iter().enumerate() {
                 rooted[i] = source.and_then(|source| shader_cache::raster_with_root(source, root.payload()));
             }
@@ -788,6 +781,42 @@ pub(super) unsafe fn create(
             return Ok(cached);
         }
     }
+    let capture = |linked_mesh| {
+        let mut guest = original.map(|stage| stage.map(|(code, _)| code));
+        [guest[6], guest[7]] = mesh_sources.each_ref().map(|source| source.as_deref());
+        if guest[7].is_some() {
+            // A pixel mirror can differ from the root physically bound to the mesh.
+            guest[1] = rooted[1].as_deref().or(guest[1]);
+        }
+        // A replay needs the generated screen-rectangle geometry in place of its process address.
+        let mut recorded = fields;
+        if rectangles && recorded[4].is_none() && !geometry_record.is_null() {
+            recorded[4] = Some(geometry_record);
+            // SAFETY: `rectangles` means `geometry_record` is the geometry field inside the live `storage`,
+            // written above with the generated stage, whose bytes outlive pipeline creation.
+            let code = unsafe { *geometry_record };
+            if !code.pShaderBytecode.is_null() && code.BytecodeLength != 0 {
+                // SAFETY: the field names the generated stage's bytes, readable for their length.
+                guest[4] =
+                    Some(unsafe { slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) });
+            }
+        }
+        let rooted = [rooted[0].is_some(), guest[7].is_none() && rooted[1].is_some()];
+        super::pso_record::capture(
+            &native_desc,
+            &recorded,
+            super::pso_record::Graphics {
+                root: graphics_root.map(|(title, at)| {
+                    (used_root.as_deref().or_else(|| root_source.map(|r| r.serialized())).unwrap_or(title), at)
+                }),
+                layout: graphics_layout,
+                stream_output: graphics_output,
+                guest,
+                rooted,
+                linked_mesh,
+            },
+        );
+    };
     let initial = if let Some(code) = compute_code {
         let signature = match (&pipeline.scene_root, root_record) {
             (Some(root), _) => Some(root.native.clone()),
@@ -829,46 +858,15 @@ pub(super) unsafe fn create(
             // driver's cache before peers enter CreatePipelineState.
             let stage_lock = largest_heavy_stage_lock(&stages);
             let _stage_guard = stage_lock.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
-            // SAFETY: the stream storage, translated shaders, and guest-owned inputs
-            // all stay alive throughout this synchronous call on the desktop Device2.
-            // The title's bytecode per stage, where the runtime kept it: a stage
-            // this pass generated (a mesh program, the screen-rectangle geometry)
-            // has none, and keeps the bytes the stream now holds.
-            let guest = original.map(|stage| stage.map(|(code, _)| code));
-            // Mesh and amplification stages hold the program this runtime generated,
-            // not the title's, so a record keeps those bytes as they are.
-            let mut guest = [guest[0], guest[1], guest[2], guest[3], guest[4], guest[5], None, None];
-            // The screen-rectangle geometry is generated here and has no title
-            // bytecode, so its own bytes stand for it. Left out, the record kept
-            // the stage's address in this process, and the replay handed that to
-            // the driver.
-            let mut recorded = fields;
-            if rectangles && recorded[4].is_none() && !geometry_record.is_null() {
-                recorded[4] = Some(geometry_record);
-                // SAFETY: `rectangles` means `geometry_record` is the geometry field inside the live `storage`,
-                // written above with the generated stage, whose bytes outlive pipeline creation.
-                let code = unsafe { *geometry_record };
-                if !code.pShaderBytecode.is_null() && code.BytecodeLength != 0 {
-                    // SAFETY: the field names the generated stage's bytes, readable for their length.
-                    guest[4] =
-                        Some(unsafe { slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) });
-                }
+            if mesh_sources[1].is_none() {
+                capture(false);
             }
-            let rooted = [rooted[0].is_some(), rooted[1].is_some()];
-            super::pso_record::capture(
-                &native_desc,
-                &recorded,
-                super::pso_record::Graphics {
-                    root: graphics_root.map(|(title, at)| (used_root.as_deref().unwrap_or(title), at)),
-                    layout: graphics_layout,
-                    stream_output: graphics_output,
-                    guest,
-                    rooted,
-                },
-            );
             // SAFETY: `native_desc` describes `storage`, whose pointers (title data and translated stages)
             // stay valid through this synchronous call.
             let result = crate::big_stack::run_logged(&label, || unsafe { host.CreatePipelineState(&native_desc) });
+            if mesh_sources[1].is_some() && result.is_ok() {
+                capture(false);
+            }
             if let Some(pso_cache::FlightRole::Leader(lead)) = flight {
                 // Publish before waking waiters. Move the original key into the cache
                 // and keep it on failure for the linked retry.
@@ -999,8 +997,8 @@ pub(super) unsafe fn create(
     // Mesh pipelines: retranslate the mesh program against this exact pixel
     // consumer's input layout, as the VS/GS path above does.
     if status == E_INVALIDARG
-        && let (Some(mesh_field), Some((mesh_code, Some(mi))), Some((pixel_code, _)), Some((pixel, _))) =
-            (fields[7], original[7], original[1], &hashes[1])
+        && let (Some(mesh_field), Some((_, Some(mi))), Some(source), Some((pixel_code, _)), Some((pixel, _))) =
+            (fields[7], original[7], mesh_sources[1].as_deref(), original[1], &hashes[1])
         && fields[6].is_none()
         && !stream_output
     {
@@ -1009,8 +1007,7 @@ pub(super) unsafe fn create(
             // SAFETY: the length was checked above, and the bound stage stays readable for this synchronous
             // call.
             let consumer = unsafe { slice::from_raw_parts(bound.pShaderBytecode.cast::<u8>(), bound.BytecodeLength) };
-            let source = shader_cache::mesh_link_source(mesh_code, guest_root.map(|root| root.payload()), mapped);
-            if let Some(linked) = shader_cache::link_mesh(&source, (pixel, pixel_code), &stages[mi], consumer) {
+            if let Some(linked) = shader_cache::link_mesh(source, (pixel, pixel_code), &stages[mi], consumer) {
                 // SAFETY: `mesh_field` is the mesh field inside the writable `storage`; `linked` outlives the
                 // retry below.
                 unsafe {
@@ -1026,6 +1023,7 @@ pub(super) unsafe fn create(
                 });
                 match &retry {
                     Ok(_) => {
+                        capture(true);
                         static MESH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
                         let n = MESH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         if n < 8 || n.is_power_of_two() {

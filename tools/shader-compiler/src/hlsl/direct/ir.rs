@@ -17,6 +17,8 @@ pub(super) enum Reg {
     V(u8),
     /// The upper console lane's copy of a vector register in paired wave64.
     Vh(u8),
+    /// Bits exported to a raster signature row and column on this path.
+    Output(u8, u8),
     ExecLo,
     ExecHi,
     VccLo,
@@ -149,6 +151,24 @@ impl Body {
         pointer
     }
 
+    /// Input components on which this straight-line result depends. Walk the
+    /// same value operands as dead-code elimination, after constant folding.
+    pub(super) fn input_mask(&self, value: Value, inputs: &HashMap<Value, u128>) -> u128 {
+        let mut pending = vec![value];
+        let mut seen = std::collections::HashSet::new();
+        let mut mask = 0;
+        while let Some(v) = pending.pop() {
+            if let Some(bit) = inputs.get(&v) {
+                mask |= bit;
+            } else if let Value::Result(id) = self.resolve(v)
+                && seen.insert(id)
+            {
+                operands(&self.insts[id as usize].0, &mut |v| pending.push(v));
+            }
+        }
+        mask
+    }
+
     /// A new empty block, for control flow a single instruction needs.
     pub(super) fn add_block(&mut self) -> usize {
         self.blocks.push(Block { preds: Vec::new(), phis: Vec::new(), code: Vec::new(), sealed: false });
@@ -176,6 +196,7 @@ impl Body {
             Reg::Vh(n) => self.vhtable.clone().map(|t| (t, usize::from(n))),
             Reg::S(n) if usize::from(n) < 128 => self.stable.clone().map(|t| (t, usize::from(n))),
             Reg::S(_)
+            | Reg::Output(_, _)
             | Reg::ExecLo
             | Reg::ExecHi
             | Reg::VccLo
@@ -252,6 +273,18 @@ impl Body {
         };
         self.defs.insert((reg, block), value);
         value
+    }
+
+    /// Merge two already computed values at the join of a forward branch.
+    pub(super) fn merge_value(&mut self, block: usize, ty: TypeId, edges: [(usize, Value); 2]) -> Value {
+        if edges[0].1 == edges[1].1 {
+            return edges[0].1;
+        }
+        let incoming = edges.into_iter().map(|(pred, value)| (value, pred.try_into().expect("block index"))).collect();
+        let id = u32::try_from(self.insts.len()).expect("instruction index");
+        self.insts.push((Instruction::Phi(ty, incoming), Some(ty)));
+        self.blocks[block].phis.push(id);
+        Value::Result(id)
     }
 
     fn new_phi(&mut self, block: usize) -> u32 {

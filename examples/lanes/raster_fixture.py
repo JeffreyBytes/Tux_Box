@@ -519,7 +519,7 @@ def heap_stride_pixel():
 
 
 def mesh(table=False):
-    """Synthetic NGG mesh program with guarded FP16 position (stage 13)."""
+    """A guarded mesh position, or a corner read through a mesh-rewritten table."""
     resources = (*MESH_RESOURCES, [4, 3, 20, 20]) if table else MESH_RESOURCES
     user = (*MESH_USER, [3, 0, 1, 20, 0x101]) if table else MESH_USER
     used = (*MESH_USED, [0x300, 0, 20, 1, 0x1_0104]) if table else MESH_USED
@@ -527,7 +527,14 @@ def mesh(table=False):
     info[31] = 2
     struct.pack_into("<HH", info, 16, 128, 128)
     struct.pack_into("<3I", info, 40, 128, 1, 1)
-    return container(0xD0065, image(2, MESH_CODE, user, used), [
+    code = MESH_CODE
+    if table:
+        # Read the raw word at table 1, slot 0 (t20 space3), then XOR
+        # root constant b501 into it to recover the triangle's far corner.
+        reads = (0xbe920309, 0xbe930380, 0xf4080309, 0xfa000000, 0xbf8cc07f,
+                 0xe0300000, 0x80031e00, 0xbf8c3f70, 0x3a3c3c08)
+        code = (*MESH_HEAP_READ_CODE[:10], *reads, *MESH_HEAP_READ_CODE[18:])
+    return container(0xD0065, image(2, code, user, used), [
         (b"OSGN", signature([("SV_Position", 0, 1, 3, 0, 15, 0)])),
         (b"PSV0", info),
     ])

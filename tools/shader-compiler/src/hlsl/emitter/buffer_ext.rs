@@ -172,14 +172,14 @@ impl<'a> Emitter<'a> {
             for ch in 0..channels {
                 let expr = match dfmt {
                     24 if ch < 2 => {
-                        format!("asuint(max(-1.0f, float(asint({packed} << {}u) >> 16) / 32767.0f))", 16 - ch * 16)
+                        format!("tb_norm_bits(max(-32767, asint({packed} << {}u) >> 16), 15u)", 16 - ch * 16)
                     }
                     24 => "0u".to_string(),
                     50 => {
-                        let mx = if ch == 3 { 3 } else { 1023 };
-                        format!("asuint(float(({packed} >> {}u) & {mx}u) / {mx}.0f)", ch * 10)
+                        let (mask, width) = if ch == 3 { (3, 2) } else { (1023, 10) };
+                        format!("tb_norm_bits(int(({packed} >> {}u) & {mask}u), {width}u)", ch * 10)
                     }
-                    56 => format!("asuint(float(({packed} >> {}u) & 255u) / 255.0f)", ch * 8),
+                    56 => format!("tb_norm_bits(int(({packed} >> {}u) & 255u), 8u)", ch * 8),
                     60 => format!("(({packed} >> {}u) & 255u)", ch * 8),
                     20 | 22 if ch == 0 => packed.clone(),
                     20 | 22 => {
@@ -196,7 +196,7 @@ impl<'a> Emitter<'a> {
                     23 | 27 | 29 if ch >= 2 => {
                         (if ch == 3 { if dfmt == 27 { "1u" } else { "asuint(1.0f)" } } else { "0u" }).to_string()
                     }
-                    23 => format!("asuint(float(({packed} >> {}u) & 65535u) / 65535.0f)", ch * 16),
+                    23 => format!("tb_norm_bits(int(({packed} >> {}u) & 65535u), 16u)", ch * 16),
                     27 => format!("(({packed} >> {}u) & 65535u)", ch * 16),
                     29 => format!("asuint(f16tof32({packed} >> {}u))", ch * 16),
                     _ => return Err(format!("unsupported typed buffer format {dfmt}")),

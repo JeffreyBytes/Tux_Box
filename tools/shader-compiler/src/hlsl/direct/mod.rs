@@ -35,7 +35,9 @@ mod product;
 pub use probe::{Probe, with_probe};
 mod paired;
 mod pointer;
+mod raster;
 mod ray;
+pub(in crate::hlsl) use raster::{lower_mesh, lower_raster};
 mod sad;
 mod scalar;
 mod sdwa;
@@ -229,6 +231,8 @@ struct Lowering<'e, 'a> {
     /// Scalar registers holding a heap index the lanes may disagree on
     /// (`nonuniform_heap_sgprs`), as of the instruction being lowered.
     nonuniform: BTreeSet<u8>,
+    /// Only true while lowering lane-local ALU in a pixel export tail.
+    unmasked_pixel_output: bool,
     /// The instruction being lowered (`Emitter::cur_idx`).
     current: usize,
     /// `tb_swizzle`, the group's exchange array, once made (`walk`).
@@ -254,7 +258,8 @@ impl<'e, 'a> Lowering<'e, 'a> {
         let insns = &em.insns;
         let block_of = flow::block_map(em, barrier_blocks)?;
         let sample_loops = flow::sample_loops(em, &block_of, dispatch, walked)?;
-        let derivatives = sample_loops.values().any(|&in_loop| !in_loop);
+        // Pixel derivatives use raster quads. Only compute shaders need a thread-group layout.
+        let derivatives = em.is_cs && sample_loops.values().any(|&in_loop| !in_loop);
         if derivatives {
             em.check_compute_derivatives()?;
             if em.paired {
@@ -311,6 +316,7 @@ impl<'e, 'a> Lowering<'e, 'a> {
             derivatives,
             dispatch: None,
             nonuniform: BTreeSet::new(),
+            unmasked_pixel_output: false,
             current: 0,
             swizzle: None,
             res_override: None,
@@ -798,15 +804,6 @@ impl<'e, 'a> Lowering<'e, 'a> {
     }
 
     /// A vector register write, kept to lanes in EXEC.
-    fn write_vector(&mut self, block: usize, o: &Opnd, value: Value) -> Result<(), String> {
-        let reg = self.reg(o)?;
-        let old = self.body.read(reg, block);
-        let active = self.active(block);
-        let kept = self.select(block, active, value, old);
-        self.body.write(reg, block, kept);
-        Ok(())
-    }
-
     /// Run `then` only in lanes in EXEC; the block execution continues in.
     fn in_exec(
         &mut self,

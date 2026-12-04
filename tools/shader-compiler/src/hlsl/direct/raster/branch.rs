@@ -1,0 +1,261 @@
+//! Forward uniform branches. Resource reads execute only in their guest arm.
+//! Registers live on both paths acquire SSA phis at the join.
+use super::*;
+
+pub(super) fn conditional(ins: &Insn) -> bool {
+    matches!(ins.mnemonic.as_str(), "s_cbranch_scc0" | "s_cbranch_scc1" | "s_cbranch_vccz" | "s_cbranch_vccnz")
+}
+
+pub(super) fn target(insns: &[Insn], branch: &Insn) -> Result<usize, String> {
+    let pc = branch.pc() + 4 + 4 * branch.aux.imm;
+    insns.binary_search_by_key(&pc, Insn::pc).map_err(|_| "direct: raster branch target is not an instruction".into())
+}
+
+pub(super) fn invalidates_condition(ins: &Insn) -> bool {
+    matches!(ins.enc, Enc::Sop1 | Enc::Sop2 | Enc::Sopk | Enc::Sopc)
+        && !matches!(
+            ins.mnemonic.as_str(),
+            "s_mov_b32"
+                | "s_mov_b64"
+                | "s_movk_i32"
+                | "s_cselect_b32"
+                | "s_cselect_b64"
+                | "s_brev_b32"
+                | "s_mul_i32"
+                | "s_mulk_i32"
+                | "s_getreg_b32"
+                | "s_setreg_imm32_b32"
+        )
+}
+
+pub(super) fn fork(l: &mut Lowering, block: usize, condition: Value) -> (usize, usize) {
+    let (yes, no) = (l.body.add_block(), l.body.add_block());
+    l.body.push(
+        block,
+        Instruction::CondBranch(condition, yes.try_into().expect("raster block"), no.try_into().expect("raster block")),
+        None,
+    );
+    l.body.add_edge(block, yes);
+    l.body.add_edge(block, no);
+    l.body.seal(yes);
+    (yes, no)
+}
+
+pub(super) fn surviving_wave(l: &mut Lowering, block: usize, condition: Value) -> usize {
+    let (alive, empty) = fork(l, block, condition);
+    l.body.seal(empty);
+    let yes = l.dx.int(l.dx.t.i1, 1);
+    kill::discard(l, empty, yes);
+    l.body.push(empty, Instruction::Return(None), None);
+    alive
+}
+
+#[derive(Clone)]
+pub(super) struct State {
+    pub defined: BTreeMap<Reg, Defined>,
+    pub quad: Option<quad::QuadExec>,
+    pub bary_overwritten: bool,
+    pub discard: Option<Value>,
+    pub packs: HashMap<usize, [Value; 2]>,
+}
+
+pub(super) struct Scope {
+    start: usize,
+    pub target: usize,
+    after: usize,
+    other_arm: State,
+    other_predecessor: usize,
+}
+
+impl Scope {
+    pub fn begin(l: &mut Lowering, block: usize, state: &State, target: usize) -> Result<(Self, usize), String> {
+        let start = l.current;
+        let branch = &l.em.insns[start];
+        if target <= start {
+            return Err("direct: backward uniform raster branch".into());
+        }
+        let flag = if branch.mnemonic.starts_with("s_cbranch_vcc") {
+            if state.defined.get(&Reg::VccLo) == Some(&Defined::VertexPredicate { word: 0, uniform: true }) {
+                l.body.read(Reg::VccLo, block)
+            } else {
+                state
+                    .quad
+                    .as_ref()
+                    .and_then(|q| q.uniform_vcc(l, block, &state.defined))
+                    .ok_or_else(|| format!("direct: VCC branch needs a uniform mask at {:#x}", branch.offset))?
+            }
+        } else if state.defined.contains_key(&Reg::Scc) {
+            l.body.read(Reg::Scc, block)
+        } else {
+            return Err("direct: raster branch needs a defined uniform SCC".into());
+        };
+        let zero = l.dx.i32(0);
+        let predicate = if matches!(branch.mnemonic.as_str(), "s_cbranch_scc1" | "s_cbranch_vccnz") {
+            Predicate::Eq
+        } else {
+            Predicate::Ne
+        };
+        let condition = l.compare(block, predicate, flag, zero);
+        Ok(Self::guard(l, block, state, target, condition))
+    }
+
+    pub fn guard(l: &mut Lowering, block: usize, state: &State, target: usize, condition: Value) -> (Self, usize) {
+        let (inside, after) = fork(l, block, condition);
+        (Self { start: l.current, target, after, other_arm: state.clone(), other_predecessor: block }, inside)
+    }
+
+    fn scalar_writes(&self, l: &Lowering, end: usize) -> BTreeSet<Reg> {
+        let mut written = BTreeSet::new();
+        for ins in &l.em.insns[self.start + 1..end] {
+            if let Some(Opnd::Sgpr(n)) = ins.dst.first() {
+                let width = if ins.enc == Enc::Smem {
+                    1 << (ins.op % 8)
+                } else if ins.mnemonic.ends_with("64")
+                    || ins.mnemonic.starts_with("v_cmp_") && !crate::meta::pixel_wave32(&l.em.ex.fssm)
+                {
+                    2
+                } else {
+                    1
+                };
+                written.extend((*n..n.saturating_add(width)).map(Reg::S));
+            }
+        }
+        written
+    }
+
+    /// Quads can skip a scalar write even when another quad in their guest
+    /// wave executes it. Its SGPR cannot escape the sampling arm as data.
+    pub fn close_selection(
+        self,
+        l: &mut Lowering,
+        block: usize,
+        state: &mut State,
+        selected: Value,
+    ) -> Result<(usize, Value), String> {
+        let zero = l.dx.i32(0);
+        let bit = l.body.merge_value(self.after, l.dx.t.i32, [(block, selected), (self.other_predecessor, zero)]);
+        Ok((self.close_resource_arm(l, block, state)?, bit))
+    }
+
+    pub fn close_resource_arm(self, l: &mut Lowering, block: usize, state: &mut State) -> Result<usize, String> {
+        let mut writes = self.scalar_writes(l, self.target);
+        for ins in &l.em.insns[self.start + 1..self.target] {
+            if ins.dst == [Opnd::VccLo] {
+                writes.extend([Reg::VccLo, Reg::VccHi]);
+            }
+            if invalidates_condition(ins) || ins.dst == [Opnd::Scc] {
+                writes.insert(Reg::Scc);
+            }
+        }
+        let block = self.merge(l, block, state, false)?;
+        state.defined.retain(|reg, _| !writes.contains(reg));
+        if let Some(q) = &mut state.quad {
+            q.forget_guard_writes(&writes);
+        }
+        Ok(block)
+    }
+
+    pub fn jump(l: &mut Lowering, block: usize, state: &State, target: usize) -> Self {
+        let after = l.body.add_block();
+        l.body.push(block, Instruction::Branch(after.try_into().expect("raster block")), None);
+        l.body.add_edge(block, after);
+        Self { start: l.current, target, after, other_arm: state.clone(), other_predecessor: block }
+    }
+
+    /// Resume the first incoming edge when the preceding instruction has no fallthrough.
+    pub fn after_return(self, l: &mut Lowering, state: &mut State) -> usize {
+        let written = self.scalar_writes(l, self.target);
+        *state = self.other_arm;
+        state.defined.retain(|r, v| {
+            !written.contains(r) || matches!(v, Defined::Word | Defined::LowHalf | Defined::HeapSamplerWord(..))
+        });
+        l.body.seal(self.after);
+        self.after
+    }
+
+    pub fn close(self, l: &mut Lowering, block: usize, state: &mut State) -> Result<usize, String> {
+        self.merge(l, block, state, true)
+    }
+
+    fn merge(mut self, l: &mut Lowering, block: usize, state: &mut State, wave_uniform: bool) -> Result<usize, String> {
+        let written = self.scalar_writes(l, self.target);
+        state.bary_overwritten |= self.other_arm.bary_overwritten;
+        if state.discard != self.other_arm.discard {
+            let no = l.dx.int(l.dx.t.i1, 0);
+            state.discard = Some(l.body.merge_value(
+                self.after,
+                l.dx.t.i1,
+                [(block, state.discard.unwrap_or(no)), (self.other_predecessor, self.other_arm.discard.unwrap_or(no))],
+            ));
+        }
+        if let (Some(left), Some(right)) = (&mut state.quad, &mut self.other_arm.quad) {
+            left.remember_full_exec(&state.defined);
+            right.remember_full_exec(&self.other_arm.defined);
+        }
+        merge_defs(&mut state.defined, &self.other_arm.defined, &written);
+        l.body.push(block, Instruction::Branch(self.after.try_into().expect("raster block")), None);
+        l.body.add_edge(block, self.after);
+        l.body.seal(self.after);
+        if let (Some(q), Some(prior)) = (&mut state.quad, &self.other_arm.quad) {
+            q.merge(l, prior, &written, [block, self.other_predecessor, self.after], wave_uniform)?;
+            l.body.write(Reg::ExecLo, self.after, q.coverage());
+        }
+        state.packs.retain(|id, value| self.other_arm.packs.get(id) == Some(value));
+        Ok(self.after)
+    }
+}
+
+/// Keep every forward edge until its destination, including branches which
+/// cross another arm. A join with several predecessors is built from binary
+/// joins, so the EXEC and discard phis always name their actual predecessors.
+#[derive(Default)]
+pub(super) struct Forward {
+    pending: BTreeMap<usize, Vec<Scope>>,
+    no_fallthrough: bool,
+}
+
+impl Forward {
+    pub fn add(&mut self, scope: Scope) {
+        self.pending.entry(scope.target).or_default().push(scope);
+    }
+
+    pub fn next(&self) -> Option<usize> {
+        self.pending.first_key_value().map(|(&index, _)| index)
+    }
+
+    pub fn ended(&mut self) {
+        self.no_fallthrough = true;
+    }
+
+    pub fn enter(&mut self, l: &mut Lowering, mut block: usize, state: &mut State) -> Result<usize, String> {
+        for edge in self.pending.remove(&l.current).into_iter().flatten() {
+            block = if self.no_fallthrough {
+                self.no_fallthrough = false;
+                edge.after_return(l, state)
+            } else {
+                edge.close(l, block, state)?
+            };
+        }
+        Ok(block)
+    }
+}
+
+pub(super) fn merge_defs(live: &mut BTreeMap<Reg, Defined>, skipped: &BTreeMap<Reg, Defined>, written: &BTreeSet<Reg>) {
+    live.retain(|reg, value| {
+        let Some(prior) = skipped.get(reg) else { return false };
+        match (*value, *prior) {
+            (Defined::WaveUniform, Defined::WaveUniform) => true,
+            (Defined::Word | Defined::WaveUniform, Defined::Word) | (Defined::Word, Defined::WaveUniform) => {
+                *value = Defined::Word;
+                true
+            }
+            (Defined::Word | Defined::WaveUniform | Defined::LowHalf, Defined::LowHalf)
+            | (Defined::LowHalf, Defined::Word | Defined::WaveUniform) => {
+                *value = Defined::LowHalf;
+                true
+            }
+            (a @ Defined::HeapSamplerWord(..), b) => a == b,
+            (a, b) => a == b && !written.contains(reg),
+        }
+    });
+}

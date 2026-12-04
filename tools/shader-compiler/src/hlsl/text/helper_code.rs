@@ -263,3 +263,13 @@ uint tb_dot8_u4(uint a, uint b, uint acc, bool sat) {
     return (sat && s < acc) ? 0xffffffffu : s;
 }
 "#;
+
+/// Rounded binary32 conversion for normalized packed integer buffer fields.
+pub(in crate::hlsl) const NORMALIZED_BUFFER_HELPER: &str = r#"uint tb_norm_bits(int x, uint width) {
+    uint bits = asuint(float(x));
+    uint significand = (bits & 0x7fffffu) | 0x800000u;
+    uint denominator = (1u << width) - 1u;
+    uint correction = (significand + (denominator >> 1)) / denominator;
+    return x == 0 ? 0u : (bits - (width << 23)) + correction;
+}
+"#;

@@ -153,7 +153,8 @@ impl Lowering<'_, '_> {
             let start = self.dx.i32(HEAP_TEST_BASE + view as u32 * HEAP_TEST_SLOTS);
             index = self.bin(block, BinOp::Add, start, within);
         }
-        let nonuniform = self.em.pixel_heap || self.nonuniform.contains(&reg);
+        // A host wave may contain indices computed by different 64-lane guest mesh waves.
+        let nonuniform = self.em.pixel_heap || self.em.ex.stage == crate::Stage::Mesh || self.nonuniform.contains(&reg);
         let kind = view_kind(view)?;
         Ok(self.heap_handle_at(block, index, false, nonuniform, kind))
     }

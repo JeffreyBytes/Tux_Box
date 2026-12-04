@@ -460,3 +460,29 @@ fn a_first_lane_read_of_a_shared_value_is_the_pixels_own() {
     assert!(!per_quad_only(&lowered(&varying)));
     assert!(super::super::translate(&pixel(&varying)).is_err());
 }
+
+#[test]
+fn converge_only_execz_arms_with_predicated_quad_broadcasts() {
+    use super::super::pixel_quad::converge_swizzle_arms;
+    let words = [
+        0xbf88_0003, // s_cbranch_execz past the broadcast and move
+        0xd8d4_8055,
+        0x0400_0001, // ds_swizzle_b32 v4, v1, broadcast lane 1
+        0x7e0a_0304, // v_mov_b32 v5, v4
+        0xbf81_0000,
+    ];
+    for (offset, word, converged) in [
+        (0, words[0], true),
+        (0, 0xbf88_0001, false), // target is the second word of the broadcast
+        (0, 0xbf89_0003, false), // EXECNZ has the opposite sense
+        (1, 0xd8d4_804e, false), // different source per lane
+        (3, 0xbe85_0387, false), // scalar write must skip the arm when EXEC is empty
+    ] {
+        let mut input = words;
+        input[offset] = word;
+        let mut code = disassemble(&pixel(&input).isa);
+        let original = code[0].mnemonic.clone();
+        converge_swizzle_arms(&mut code);
+        assert_eq!(code[0].mnemonic, if converged { "s_nop" } else { &original });
+    }
+}

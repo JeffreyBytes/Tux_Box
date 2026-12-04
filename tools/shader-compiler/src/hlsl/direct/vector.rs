@@ -75,6 +75,19 @@ pub(super) fn ported(m: &str) -> bool {
 }
 
 impl Lowering<'_, '_> {
+    pub(super) fn write_vector(&mut self, block: usize, o: &Opnd, value: Value) -> Result<(), String> {
+        let reg = self.reg(o)?;
+        if self.unmasked_pixel_output {
+            self.body.write(reg, block, value);
+            return Ok(());
+        }
+        let old = self.body.read(reg, block);
+        let active = self.active(block);
+        let kept = self.select(block, active, value, old);
+        self.body.write(reg, block, kept);
+        Ok(())
+    }
+
     /// `a` or `b` by `predicate`: min and max.
     pub(super) fn pick(&mut self, block: usize, predicate: Predicate, a: Value, b: Value) -> Value {
         let first = self.compare(block, predicate, a, b);

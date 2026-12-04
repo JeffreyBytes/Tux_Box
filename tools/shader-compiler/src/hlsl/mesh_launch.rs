@@ -475,6 +475,47 @@ fn ends_the_wave(op: &Insn) -> bool {
         || op.dst.iter().any(|dst| matches!(dst, Opnd::ExecLo | Opnd::ExecHi))
 }
 
+/// The mesh emitter stores one predicate per invocation for EXEC save/restore.
+/// A numeric comparison of a word saved from the initial full guest wave
+/// reads all 32 active bits. Keep this proof only on forward paths where the
+/// save dominates the comparison and every intervening write is known.
+pub(super) fn full_exec_comparisons(body: &mut [Insn]) {
+    use Opnd::{ConstInt, ExecLo, Sgpr};
+
+    if !body.iter().any(|op| op.mnemonic == "s_mov_b64" && op.src == [ExecLo])
+        || body.iter().any(|op| {
+            !op.is_complete()
+                || op.mnemonic.starts_with("s_movrel")
+                || op.mnemonic.starts_with("tb_")
+                || is_branch(op) && !(op.enc == Enc::Sopp && Emitter::branch_cond(op.op).is_some() && op.aux.imm >= 0)
+        })
+    {
+        return;
+    }
+    let mut full_entry = true;
+    let mut saved = std::collections::BTreeSet::new();
+    for op in body {
+        if op.enc == Enc::Sopc && op.mnemonic.starts_with("s_cmp_") && op.mnemonic.ends_with("32") {
+            for operand in &mut op.src {
+                if let Sgpr(n) = operand
+                    && saved.contains(n)
+                {
+                    *operand = ConstInt(-1);
+                }
+            }
+        }
+        saved.retain(|&n| !crate::rdna2::clobbers_scalar(op, n));
+        if full_entry
+            && op.mnemonic == "s_mov_b64"
+            && op.src == [ExecLo]
+            && let [Sgpr(n @ 0..=104)] = op.dst[..]
+        {
+            saved.extend([n, n + 1]);
+        }
+        full_entry &= !is_branch(op) && !ends_the_wave(op);
+    }
+}
+
 /// Group identifiers that set every bit of the 16-bit group dimension on its
 /// own, so a value that equals the identifier for each of them is a candidate,
 /// together with the runs an addition needs to carry.

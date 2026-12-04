@@ -522,11 +522,6 @@ impl Lowering<'_, '_> {
         self.fast(block, BinOp::Mul, a, b)
     }
 
-    /// HLSL `max` of two floats (DXIL `FMax`).
-    pub(super) fn float_max(&mut self, block: usize, a: Value, b: Value) -> Value {
-        self.binary(block, op::FMAX, a, b)
-    }
-
     /// `asuint(f16tof32(x))`: the low half of `x` as binary16.
     pub(super) fn half_to_float_bits(&mut self, block: usize, x: Value) -> Value {
         let (f32, i32) = (self.dx.t.f32, self.dx.t.i32);

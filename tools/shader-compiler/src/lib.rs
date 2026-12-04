@@ -20,7 +20,7 @@ use tuxbox_dxbc::fssm;
 #[cfg(feature = "legacy-hlsl")]
 pub mod hlsl;
 #[cfg(feature = "legacy-hlsl")]
-pub use hlsl::{ComputeDxil, translate_compute_dxil};
+pub use hlsl::{ComputeDxil, ShaderDxil, translate_compute_dxil, translate_dxil};
 #[cfg(feature = "legacy-hlsl")]
 pub mod meta;
 mod native_compute;

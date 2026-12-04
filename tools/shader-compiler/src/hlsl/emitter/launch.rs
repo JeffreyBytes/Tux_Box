@@ -88,6 +88,17 @@ fn assigned(prologue: &str) -> BTreeSet<&str> {
 }
 
 impl Emitter<'_> {
+    /// The pixel primitive mask follows the last user-data register. The
+    /// rasterizer supplies the corresponding primitive for host interpolation.
+    pub(in crate::hlsl) fn pixel_primitive_mask(&self) -> Option<u8> {
+        if self.ex.stage != Stage::Pixel {
+            return None;
+        }
+        let (regs, _) = launch_registers(self.ex)?;
+        let r = u8::try_from(*regs.last()?).ok()?;
+        (r >= 8 && only_reaches_m0(&self.insns, r)).then_some(r)
+    }
+
     /// The header line naming the unsupplied launch registers, or nothing.
     pub(in crate::hlsl) fn unsupplied_line(&self) -> String {
         if self.unsupplied.is_empty() {

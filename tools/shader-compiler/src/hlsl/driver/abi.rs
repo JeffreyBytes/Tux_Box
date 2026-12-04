@@ -225,3 +225,47 @@ pub(in crate::hlsl) fn compute_heap_base(ex: &ShaderExtract) -> Option<u8> {
 #[cfg(test)]
 #[path = "../../tests/hlsl/abi.rs"]
 mod tests;
+
+/// Merged ES and GS limit EXEC to the vertex or primitive count for this wave.
+/// Return the temporary register only when the complete mask sequence agrees.
+pub(in crate::hlsl) fn merged_wave_mask(code: &[Insn], stage: Stage) -> Option<u8> {
+    let field = match stage {
+        Stage::Geometry => 0x80008,
+        Stage::Vertex => 0x80000,
+        Stage::Pixel
+        | Stage::Hull
+        | Stage::Domain
+        | Stage::Compute
+        | Stage::Mesh
+        | Stage::Amplification
+        | Stage::Unknown(_) => return None,
+    };
+    let [count, mask, test, select, ..] = code else { return None };
+    let [Opnd::Sgpr(dst)] = count.dst.as_slice() else { return None };
+    if !matches!(count.mnemonic.as_str(), "s_bfe_i32" | "s_bfe_u32")
+        || count.src != [Opnd::Sgpr(3), Opnd::Literal(field)]
+        || mask.mnemonic != "s_bfm_b64"
+        || mask.dst != [Opnd::ExecLo]
+        || mask.src != [Opnd::Sgpr(*dst), Opnd::ConstInt(0)]
+        || test.mnemonic != "s_cmp_eq_u32"
+        || test.src != [Opnd::Sgpr(*dst), Opnd::ConstInt(64)]
+        || select.mnemonic != "s_cselect_b64"
+        || select.dst != [Opnd::ExecLo]
+        || select.src != [Opnd::ConstInt(-1), Opnd::ExecLo]
+    {
+        return None;
+    }
+    Some(*dst)
+}
+
+/// Both halves of a merged export/geometry shader start user data after eight system SGPRs.
+pub(in crate::hlsl) fn merged_raster(ex: &ShaderExtract) -> bool {
+    if !matches!(ex.stage, Stage::Geometry | Stage::Vertex) {
+        return false;
+    }
+    let insns = disassemble(&ex.isa[..ex.isa.len().min(96)]);
+    insns
+        .iter()
+        .position(|i| !matches!(i.mnemonic.as_str(), "v_nop" | "s_nop" | "s_inst_prefetch"))
+        .is_some_and(|i| merged_wave_mask(&insns[i..], ex.stage).is_some())
+}

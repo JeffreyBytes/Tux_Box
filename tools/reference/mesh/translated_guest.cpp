@@ -41,12 +41,24 @@ static std::vector<char> load(const char* path) {
 
 static void run(const char* name, bool draw, bool clipped, FILE* file) {
     const auto mesh = load((std::string(name) + ".cso").c_str());
-    const auto pixel = load("pixel.cso");
+    const std::string id(name);
+    const bool clipAttributes = id.find("clip-attributes-") != std::string::npos;
+    const auto pixel = load(clipAttributes ? "clip-pixel.cso" : id.find("widest-") != std::string::npos ? "widest-pixel.cso" :
+                            id.find("wide-") != std::string::npos ? "wide-pixel.cso" : "pixel.cso");
     ComPtr<ID3D12Device> provider;
     check(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&provider)), "desktop device");
-    D3D12_ROOT_PARAMETER parameter{};
+    const bool bound = id.find("bound-") != std::string::npos;
+    D3D12_ROOT_PARAMETER params[3]{};
+    auto& parameter = params[0];
     parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
-    D3D12_ROOT_SIGNATURE_DESC desc{1, &parameter, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+    params[1].Descriptor = {9, 3};
+    params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_MESH;
+    params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[2].Constants = {33, 1, 2};
+    params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_MESH;
+    D3D12_ROOT_SIGNATURE_DESC desc{bound ? 3u : 1u, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
     ComPtr<ID3DBlob> blob;
     check(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr), "serialize root");
     ComPtr<ID3D12RootSignature> root;
@@ -100,6 +112,18 @@ static void run(const char* name, bool draw, bool clipped, FILE* file) {
     D3D12_RECT scissor = clipped ? D3D12_RECT{2, 1, 6, 5} : D3D12_RECT{0, 0, 8, 8};
     list->RSSetViewports(1, &viewport);
     list->RSSetScissorRects(1, &scissor);
+    ComPtr<ID3D12Resource> raw;
+    if (bound) {
+        raw = buffer(owner.Get(), D3D12_HEAP_TYPE_UPLOAD);
+        const float data[]{-19.f, id.find("bound-raw-") != std::string::npos ? -3.f : 1.f};
+        void* address{};
+        check(raw->Map(0, &none, &address), "map mesh raw SRV");
+        std::memcpy(address, data, sizeof(data));
+        raw->Unmap(0, nullptr);
+        const float rootWords[]{0.75f, id.find("bound-constants-") != std::string::npos ? -2.75f : 1.25f};
+        list->SetGraphicsRootShaderResourceView(1, raw->GetGPUVirtualAddress());
+        list->SetGraphicsRoot32BitConstants(2, 2, rootWords, 0);
+    }
     list->DispatchMesh(1, 1, 1);
     D3D12_RESOURCE_BARRIER barrier{};
     barrier.Transition = {output.Get(), 0, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -127,7 +151,7 @@ static void run(const char* name, bool draw, bool clipped, FILE* file) {
     UINT matched = 0;
     for (UINT i = 0; i < 64; ++i) {
         const UINT x = i % 8, y = i / 8;
-        const bool covered = draw && (!clipped || (x >= 2 && x < 6 && y >= 1 && y < 5));
+        const bool covered = draw && (!clipAttributes || x >= 4) && (!clipped || (x >= 2 && x < 6 && y >= 1 && y < 5));
         const UINT expected = covered ? 0x2468ace0 : seed;
         matched += static_cast<const UINT*>(data)[i] == expected;
     }
@@ -146,12 +170,18 @@ int main() {
         for (const char* name : {"plain-3", "swizzle-3", "plain-67", "swizzle-67",
                                  "plain-128", "swizzle-128", "plain-0", "swizzle-0",
                                  "plain-129", "swizzle-129", "bad-index", "half-3", "half-67", "half-128",
-                                 "loop-3", "loop-67", "loop-128", "lds-128", "own-3", "wide-128", "widest-128"}) {
+                                 "loop-3", "loop-67", "loop-128", "lds-128", "own-3", "wide-128", "widest-128",
+                                 "bound-3", "bound-raw-3", "bound-constants-3", "clip-attributes-3", "scratch-3", "branch-3", "branch-67", "bound-first-3"}) {
             const std::string id(name);
             const bool draw = id != "bad-index" && id.find("-0") == std::string::npos
-                && id.find("-129") == std::string::npos;
+                && id.find("-129") == std::string::npos && id != "bound-raw-3" && id != "bound-constants-3";
             run(name, draw, false, file);
             run(name, draw, true, file);
+            if (id.rfind("plain-", 0) == 0 || id == "bad-index" || id == "clip-attributes-3" || id == "scratch-3" || id.rfind("branch-", 0) == 0 || id == "wide-128" || id == "widest-128" || id.rfind("bound-", 0) == 0) {
+                const auto direct = "direct-" + id;
+                run(direct.c_str(), draw, false, file);
+                run(direct.c_str(), draw, true, file);
+            }
         }
     } catch (const std::exception& e) {
         std::fprintf(file, "error=%s\n", e.what());

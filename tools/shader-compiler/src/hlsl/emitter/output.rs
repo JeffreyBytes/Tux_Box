@@ -12,6 +12,9 @@ impl<'a> Emitter<'a> {
 
     pub(in crate::hlsl) fn push_helpers(&self, h: &mut String) {
         h.push_str(ALU_HELPERS);
+        if self.body.contains("tb_norm_bits(") {
+            h.push_str(NORMALIZED_BUFFER_HELPER);
+        }
         // v_cube*_f32 and cube image coordinates call these.
         if self.body.contains("tb_cube") {
             h.push_str(CUBE_HELPERS);
@@ -968,7 +971,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {{"
             let _ =
                 writeln!(init, "    uint tb_quad = ((uint){pos_field}.x & 1u) | (((uint){pos_field}.y & 1u) << 1);");
         }
-        if ex.stage == Stage::Vertex {
+        if matches!(ex.stage, Stage::Vertex | Stage::Geometry) {
             sampler_heap::init_constants(ex, self.packed.is_some(), &self.regs, &mut init);
         }
         if is_ps {

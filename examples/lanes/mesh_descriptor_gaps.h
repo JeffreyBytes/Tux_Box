@@ -11,19 +11,24 @@ void mesh_descriptor_gaps_with(ID3D12Device* device, bool sparse) {
     auto input = buffer(device, D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_STATE_GENERIC_READ);
     const UINT expected = raster_expected;
     compute_fixture::upload(input.Get(), &expected, sizeof(expected));
+    // Using the pixel's word for the mesh corner would decode to -1.0
+    // and collapse the triangle. Its own table word decodes to 3.0.
+    auto corner = buffer(device, D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_STATE_GENERIC_READ);
+    const UINT mesh_word = expected ^ 0xffc00000u;
+    compute_fixture::upload(corner.Get(), &mesh_word, sizeof(mesh_word));
     D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
     srv.Format = DXGI_FORMAT_R32_TYPELESS;
     srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
     srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     srv.Buffer = {0, 1, 0, D3D12_BUFFER_SRV_FLAG_RAW};
-    device->CreateShaderResourceView(input.Get(), &srv, {cpu + SIZE_T(8) * stride});
+    device->CreateShaderResourceView(corner.Get(), &srv, {cpu + SIZE_T(8) * stride});
     if (stride != 32) throw std::runtime_error("expected console descriptor records");
     std::memset(reinterpret_cast<void*>(cpu + SIZE_T(9) * stride), 0xa5, SIZE_T(8) * stride);
     device->CreateShaderResourceView(input.Get(), &srv, {cpu + SIZE_T(10) * stride});
     const auto pixel = sparse ? D3D12_SHADER_BYTECODE{mesh_descriptor_gap_pixel, sizeof(mesh_descriptor_gap_pixel)}
                               : D3D12_SHADER_BYTECODE{heap_stride_pixel, sizeof(heap_stride_pixel)};
     const auto texels = draw_console_raster(device, root.Get(), pixel, DXGI_FORMAT_R32_UINT,
-        heap.Get(), {0, 8}, {mesh_descriptor_gap_mesh, sizeof(mesh_descriptor_gap_mesh)});
+        heap.Get(), {0, 8}, {mesh_descriptor_gap_mesh, sizeof(mesh_descriptor_gap_mesh)}, {}, nullptr, {mesh_word ^ 0x40400000u});
     const UINT reference = sparse ? raster_expected : heap_stride_expected;
     for (UINT texel : texels)
         if (texel != reference)

@@ -297,7 +297,7 @@ fn translate_outputs_once_impl(
     if ex.stage == Stage::Mesh {
         return mesh::translate(ex, feeds_ps, output_order);
     }
-    let Some(prepared) = prepare_stage(ex, disassemble(&ex.isa), feeds_ps, lane_read_failed)? else {
+    let Some(prepared) = prepare_stage(ex, disassemble(&ex.isa), feeds_ps, lane_read_failed, false)? else {
         return persistent::translate(ex);
     };
     prepared.emit(output_order, stencil_target, lane_read_failed)
@@ -309,6 +309,7 @@ pub(super) fn prepare_stage<'a>(
     mut insns: Vec<Insn>,
     feeds_ps: Option<&InputInterp>,
     lane_read_failed: &mut bool,
+    direct_raster: bool,
 ) -> Result<Option<PreparedStage<'a>>, String> {
     if persistent::applies(ex) {
         return Ok(None);
@@ -330,6 +331,9 @@ pub(super) fn prepare_stage<'a>(
     }
     if lone_lane::on() {
         lone_lane::prepare(&mut insns)?;
+    }
+    if is_ps && !direct_raster {
+        pixel_quad::converge_swizzle_arms(&mut insns);
     }
     // Mixed lane storage uses the full-mask emitter after structural validation.
     let mixed_lane_wave32 =
@@ -674,8 +678,14 @@ pub(super) fn prepare_stage<'a>(
     let non_straight = ex.stage == Stage::Pixel && !em.pixel_heap && em.straight_pixel_quad.is_none();
     let per_quad_only = non_straight && pixel_quad::per_quad_only(&em.insns);
     let per_quad_guard = per_quad_only.then(|| pixel_quad::quad_guard(&em.insns)).flatten();
-    let per_quad_pixel =
-        per_quad_only && per_quad_guard.is_none() && required_wave_size.is_none() && wave_alloc_width.is_none();
+    // Direct raster tracks EXEC per instruction and requires a complete quad at
+    // each native axis move. Source emission still uses its control-flow proof.
+    let direct_axis_moves =
+        direct_raster && em.insns.iter().filter(|i| is_quad_exchange(i)).all(pixel_quad::straight_axis_move);
+    let per_quad_pixel = per_quad_only
+        && (per_quad_guard.is_none() || direct_axis_moves)
+        && required_wave_size.is_none()
+        && wave_alloc_width.is_none();
     em.quad_coverage = per_quad_pixel && pixel_quad::counts_coverage(&em.insns);
     // A pixel is a wave of its own here (see `v_readfirstlane_b32`), so a reduction
     // yields that pixel's value.

@@ -158,48 +158,23 @@ fn console_mesh() -> Vec<u8> {
     bytes
 }
 
-/// The request a mesh stage is translated with holds the map exactly when the
-/// pipeline's table does. On the title's root the program would use the
-/// title's heap indices as slots of the smaller visible heap.
+/// A mesh request uses the bound root byte for byte, including its static
+/// samplers and paging parameters. Replacing it preserves the console program.
 #[test]
-#[cfg_attr(miri, ignore = "calls BCryptHash, which Miri cannot emulate")]
-fn a_mesh_request_holds_the_map_when_its_table_does() {
-    // Version 1.1, direct heap indexing: one parameter of four constants.
-    let root: Vec<u8> = [2u32, 1, 24, 0, 0, 0x400, 1, 0, 36, 4, 5, 4].iter().flat_map(|w| w.to_le_bytes()).collect();
-    let mesh = console_mesh();
-    let params = |mapped| {
-        let mapped = if mapped { MeshRoot::Mapped } else { MeshRoot::Title };
-        let request = super::super::shader_cache::mesh_link_source(&mesh, Some(&root), mapped);
-        let dxbc = tuxbox_dxbc::Dxbc::parse(&request).unwrap();
-        let part = dxbc.chunk(b"RTS0").unwrap();
-        parse_rts0(&request[part.offset..part.offset + part.size]).unwrap().params
-    };
-    assert_eq!(params(false).len(), 1);
-    let mapped = params(true);
-    assert_eq!(mapped.len(), 2);
-    assert!(matches!(mapped[1].kind, RootParamKind::Descriptor { kind: 3, register: 0, space: 32766 }));
-}
-
-/// A stage that reads a heap buffer by element is translated on the root with
-/// the map and the heap's stride table, in that order, as the pipeline's root
-/// has them. The title's parameters stay as they were.
-#[test]
-fn a_mesh_request_holds_the_stride_table_after_the_map() {
-    let root: Vec<u8> = [2u32, 1, 24, 0, 0, 0x400, 1, 0, 36, 4, 5, 4].iter().flat_map(|w| w.to_le_bytes()).collect();
-    let mesh = console_mesh();
-    let params = |gains| {
-        let request = super::super::shader_cache::mesh_link_source(&mesh, Some(&root), gains);
-        let dxbc = tuxbox_dxbc::Dxbc::parse(&request).unwrap();
-        let part = dxbc.chunk(b"RTS0").unwrap();
-        parse_rts0(&request[part.offset..part.offset + part.size]).unwrap().params
-    };
-    let strided = params(MeshRoot::Strided);
-    assert_eq!(strided.len(), 3);
-    assert!(matches!(strided[0].kind, RootParamKind::Constants { register: 4, space: 5, num32: 4 }));
-    assert!(matches!(strided[1].kind, RootParamKind::Descriptor { kind: 3, register: 0, space: 32766 }));
-    assert!(matches!(strided[2].kind, RootParamKind::Descriptor { kind: 3, register: 1, space: 32766 }));
-    // The root with the map alone holds no stride table.
-    assert_eq!(params(MeshRoot::Mapped).len(), 2);
+fn mesh_request_replaces_the_embedded_root_and_reuses_an_exact_match() {
+    use super::super::shader_cache::mesh_request;
+    use std::borrow::Cow;
+    let root: Vec<_> = [2u32, 1, 24, 0, 0, 0, 1, 7, 36, 501, 0, 1].into_iter().flat_map(u32::to_le_bytes).collect();
+    let shader = console_mesh();
+    let original = mesh_request(&shader, &root).unwrap();
+    assert!(matches!(mesh_request(&original, &root), Some(Cow::Borrowed(_))));
+    let mut changed = root;
+    changed[36..40].copy_from_slice(&502u32.to_le_bytes());
+    let replaced = mesh_request(&original, &changed).unwrap();
+    let dxbc = tuxbox_dxbc::Dxbc::parse(&replaced).unwrap();
+    let part = dxbc.chunk(b"RTS0").unwrap();
+    assert_eq!(&replaced[part.offset..part.offset + part.size], changed);
+    assert_eq!(replaced, mesh_request(&shader, &changed).unwrap());
 }
 
 /// A draw with a reflected table is not skipped under descriptor paging, and
@@ -266,6 +241,28 @@ fn a_table_whose_root_indexes_the_heap_directly_has_the_index_map() {
         assert_eq!(strided.heap_strides.is_some(), direct, "direct indexing {direct}");
         assert_eq!(root_gains(&strided), if direct { MeshRoot::Strided } else { MeshRoot::Title });
         assert_eq!(root_gains(&table), if direct { MeshRoot::Mapped } else { MeshRoot::Title });
+        for pipeline in [&plain, &table, &strided] {
+            let mesh = console_mesh();
+            let request = super::super::shader_cache::mesh_request(&mesh, pipeline.layout.payload()).unwrap();
+            let dxbc = tuxbox_dxbc::Dxbc::parse(&request).unwrap();
+            let part = dxbc.chunk(b"RTS0").unwrap();
+            let root = parse_rts0(&request[part.offset..part.offset + part.size]).unwrap();
+            assert!(MeshLayout::from_shader(&mesh, &root).unwrap().replacements.is_empty());
+            assert_eq!(root.params[0].visibility, 7);
+            let paging: Vec<_> = root
+                .params
+                .iter()
+                .filter_map(|parameter| match parameter.kind {
+                    RootParamKind::Descriptor { kind: 3, register, space: 32766 } => Some(register),
+                    RootParamKind::Table(_) | RootParamKind::Constants { .. } | RootParamKind::Descriptor { .. } => {
+                        None
+                    }
+                })
+                .collect();
+            let expected: Vec<_> =
+                (0..u32::from(pipeline.index_map.is_some()) + u32::from(pipeline.heap_strides.is_some())).collect();
+            assert_eq!(paging, expected);
+        }
         if direct {
             assert!(strided.heap_strides > strided.index_map.map(|map| map.slot));
         }

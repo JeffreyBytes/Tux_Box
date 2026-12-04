@@ -10,6 +10,8 @@ pub enum Kind {
     Pixel = 0,
     /// A vertex shader.
     Vertex = 1,
+    /// A geometry shader.
+    Geometry = 2,
     /// A compute shader.
     Compute = 5,
     /// A mesh shader.
@@ -49,7 +51,7 @@ pub struct Compute {
 const DXBC: &[u8; 4] = b"DXBC";
 const DXIL: u32 = u32::from_le_bytes(*b"DXIL");
 
-fn part(name: &[u8; 4], data: &[u8]) -> (u32, Vec<u8>) {
+pub(super) fn part(name: &[u8; 4], data: &[u8]) -> (u32, Vec<u8>) {
     (u32::from_le_bytes(*name), data.to_vec())
 }
 
@@ -71,15 +73,7 @@ fn psv0(compute: &Compute, entry: &str) -> Vec<u8> {
     }
     // Info3: the entry name's offset in the string table, after its empty string.
     word(&mut d, 1);
-    word(&mut d, u32::try_from(compute.bindings.len()).expect("few bindings"));
-    if !compute.bindings.is_empty() {
-        word(&mut d, 24);
-        for b in &compute.bindings {
-            for value in [b.class, b.space, b.lower, b.upper, b.kind, b.flags] {
-                word(&mut d, value);
-            }
-        }
-    }
+    write_bindings(&mut d, &compute.bindings);
     let mut strings = vec![0u8];
     strings.extend(entry.bytes());
     strings.push(0);
@@ -91,6 +85,18 @@ fn psv0(compute: &Compute, entry: &str) -> Vec<u8> {
     d
 }
 
+pub(crate) fn write_bindings(d: &mut Vec<u8>, bindings: &[Binding]) {
+    d.extend(u32::try_from(bindings.len()).expect("few bindings").to_le_bytes());
+    if !bindings.is_empty() {
+        d.extend(24u32.to_le_bytes());
+        for b in bindings {
+            for value in [b.class, b.space, b.lower, b.upper, b.kind, b.flags] {
+                d.extend(value.to_le_bytes());
+            }
+        }
+    }
+}
+
 /// An empty input or output signature: no elements, at offset 8.
 fn empty_signature() -> Vec<u8> {
     [0u32, 8].iter().flat_map(|w| w.to_le_bytes()).collect()
@@ -98,7 +104,7 @@ fn empty_signature() -> Vec<u8> {
 
 /// The DXIL part: the program header (kind, shader model, size in words),
 /// the bitcode header (magic, DXIL version, offset, size) and the bitcode.
-fn dxil(kind: Kind, model: (u32, u32), version: (u32, u32), bitcode: &[u8]) -> Vec<u8> {
+pub(super) fn dxil(kind: Kind, model: (u32, u32), version: (u32, u32), bitcode: &[u8]) -> Vec<u8> {
     let mut d = Vec::new();
     let total = 24 + bitcode.len().next_multiple_of(4);
     let word = |d: &mut Vec<u8>, value: u32| d.extend(value.to_le_bytes());
@@ -126,7 +132,7 @@ pub fn compute(bitcode: &[u8], model: (u32, u32), compute: &Compute, entry: &str
     assemble(&parts)
 }
 
-fn assemble(parts: &[(u32, Vec<u8>)]) -> Vec<u8> {
+pub(super) fn assemble(parts: &[(u32, Vec<u8>)]) -> Vec<u8> {
     let header = 32 + 4 * parts.len();
     let mut offsets = Vec::new();
     let mut at = header;

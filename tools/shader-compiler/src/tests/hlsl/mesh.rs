@@ -323,6 +323,24 @@ fn bytes(words: &[u32]) -> Vec<u8> {
     words.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
 
+#[test]
+fn numeric_mesh_exec_comparisons_require_a_dominating_full_save() {
+    // s_cmp_eq_u32 s44, s45. A predicated or skipped save proves neither word.
+    let compare = 0xbf06_2d2c;
+    let operands = |words: &[u32]| {
+        let mut body = disassemble(&bytes(words));
+        super::super::mesh_launch::full_exec_comparisons(&mut body);
+        body.into_iter().find(|op| op.mnemonic == "s_cmp_eq_u32").unwrap().src
+    };
+    let unknown = [Opnd::Sgpr(44), Opnd::Sgpr(45)];
+    let full = Opnd::ConstInt(-1);
+    assert_eq!(operands(&[OPEN, 0xbf84_0001, 0xbf80_0000, compare]), [full, full]);
+    assert_eq!(operands(&[OPEN, 0xbead_0380, compare]), [full, unknown[1]]); // s45 = 0
+    assert_eq!(operands(&[GUARD, OPEN, compare]), unknown);
+    assert_eq!(operands(&[0xbf84_0001, OPEN, compare]), unknown);
+    assert_eq!(operands(&[OPEN, compare, 0xbf82_fffd]), unknown);
+}
+
 /// `body` in the block the vertex-count guard opens, then `after`.
 fn guarded(body: &[u32], after: &[u32]) -> Vec<u32> {
     let mut words = vec![OPEN, GUARD, 0xbf880000 | body.len() as u32]; // s_cbranch_execz to CLOSE

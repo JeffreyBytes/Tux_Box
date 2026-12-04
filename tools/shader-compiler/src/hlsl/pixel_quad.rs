@@ -8,6 +8,41 @@ use super::{
     writes_scalar,
 };
 
+/// A guest wave skips this arm only when all of its lanes are disabled.
+/// Every write in the arm is already predicated. Keeping all host quad lanes
+/// together lets a DS broadcast see the source lane's emulated EXEC bit.
+pub(super) fn converge_swizzle_arms(code: &mut [Insn]) {
+    for at in 0..code.len() {
+        let branch = &code[at];
+        if branch.mnemonic != "s_cbranch_execz" || branch.aux.imm <= 0 {
+            continue;
+        }
+        let target = branch.pc() + 4 + branch.aux.imm * 4;
+        let Ok(end) = code.binary_search_by_key(&target, Insn::pc) else { continue };
+        let arm = &code[at + 1..end];
+        let broadcast = |i: &Insn| {
+            i.mnemonic == "ds_swizzle_b32"
+                && i.raw[0] & 0xffff_ff00 == 0xd8d4_8000
+                && i.raw[1] & 0x00ff_ff00 == 0
+                && i.raw[0] & 255 == (i.raw[0] & 3) * 0x55
+        };
+        if arm.iter().any(broadcast)
+            && arm.iter().all(|i| {
+                broadcast(i)
+                    || matches!(i.mnemonic.as_str(), "s_waitcnt" | "s_nop" | "v_nop")
+                    || matches!(i.dst.as_slice(), [Opnd::Vgpr(_)])
+                        && matches!(i.mnemonic.as_str(), "v_mov_b32" | "v_sub_f32" | "v_max_f32" | "v_fmac_f32")
+            })
+        {
+            let branch = &mut code[at];
+            branch.op = 0;
+            branch.mnemonic = "s_nop".into();
+            branch.aux.imm = 0;
+            branch.raw[0] = 0xbf80_0000;
+        }
+    }
+}
+
 /// Whether every lane-crossing operation in `code` is a quad exchange that
 /// `emit_pixel_quad_exchange` lowers from the host quad alone.
 ///

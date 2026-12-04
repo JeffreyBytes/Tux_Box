@@ -175,16 +175,16 @@ impl<'a> Emitter<'a> {
             let value = match ins.aux.imm2 {
                 // BUFFER_FORMAT_16_16_SNORM.
                 24 if channel < 2 => {
-                    format!("asuint(max(-1.0f, float(asint({packed} << {}u) >> 16) / 32767.0f))", 16 - channel * 16)
+                    format!("tb_norm_bits(max(-32767, asint({packed} << {}u) >> 16), 15u)", 16 - channel * 16)
                 }
                 24 => "0u".to_string(),
                 // BUFFER_FORMAT_2_10_10_10_UNORM.
                 50 => {
-                    let max = if channel == 3 { 3 } else { 1023 };
-                    format!("asuint(float(({packed} >> {}u) & {max}u) / {max}.0f)", channel * 10)
+                    let (mask, width) = if channel == 3 { (3, 2) } else { (1023, 10) };
+                    format!("tb_norm_bits(int(({packed} >> {}u) & {mask}u), {width}u)", channel * 10)
                 }
                 // BUFFER_FORMAT_8_8_8_8_UNORM / UINT.
-                56 => format!("asuint(float(({packed} >> {}u) & 255u) / 255.0f)", channel * 8),
+                56 => format!("tb_norm_bits(int(({packed} >> {}u) & 255u), 8u)", channel * 8),
                 60 => format!("(({packed} >> {}u) & 255u)", channel * 8),
                 // BUFFER_FORMAT_32_UINT / 32_FLOAT: X only, then (0, 0, 1).
                 20 | 22 if channel == 0 => packed.clone(),
@@ -200,7 +200,7 @@ impl<'a> Emitter<'a> {
                     (if channel == 3 { if ins.aux.imm2 == 27 { "1u" } else { "asuint(1.0f)" } } else { "0u" })
                         .to_string()
                 }
-                23 => format!("asuint(float(({packed} >> {}u) & 65535u) / 65535.0f)", channel * 16),
+                23 => format!("tb_norm_bits(int(({packed} >> {}u) & 65535u), 16u)", channel * 16),
                 27 => format!("(({packed} >> {}u) & 65535u)", channel * 16),
                 29 => format!("asuint(f16tof32({packed} >> {}u))", channel * 16),
                 _ => return Err(format!("unsupported typed buffer format {}", ins.aux.imm2)),
@@ -570,21 +570,32 @@ impl<'a> Emitter<'a> {
             }
             let n = Self::mubuf_dwords(&ins.mnemonic).ok_or("unsupported MUBUF op")?;
             let Opnd::Vgpr(vd) = ins.dst[0] else { return Err("bad vdata".into()) };
+            let raster = matches!(self.ex.stage, Stage::Pixel | Stage::Vertex);
+            let address = |limit| -> Result<String, String> {
+                let v = r(&ins.src[0])?;
+                Ok(if raster { format!("min({v}, {limit}u)") } else { v })
+            };
             let base = if offen {
-                format!("({:#x}u + {})", crate::rdna2::low_word(ins.aux.imm), r(&ins.src[0])?)
+                format!("({:#x}u + {})", crate::rdna2::low_word(ins.aux.imm), address(65536)?)
             } else if idxen {
                 // Indexed access to a constant buffer = a dynamically indexed cbuffer array.
                 // Elements of cbuffer arrays are 16-byte registers, which is the stride the
                 // CBV descriptor carries (inferred: the title reads 3 dwords per element).
-                format!("({:#x}u + {} * 16u)", crate::rdna2::low_word(ins.aux.imm), r(&ins.src[0])?)
+                format!("({:#x}u + {} * 16u)", crate::rdna2::low_word(ins.aux.imm), address(4096)?)
             } else {
                 format!("{:#x}u", crate::rdna2::low_word(ins.aux.imm))
             };
             let t = self.tmp;
             self.tmp += 1;
             self.line(&format!("uint t{t} = {base} >> 2;"));
-            let values: Vec<String> =
-                (0..n).map(|k| format!("cb{slot}[((t{t} + {k}u) >> 2) & 4095u][(t{t} + {k}u) & 3u]")).collect();
+            let values: Vec<String> = (0..n)
+                .map(|k| {
+                    let word = format!("(t{t} + {k}u)");
+                    let at = if raster { format!("({word} < 16384u ? {word} : 0u)") } else { word.clone() };
+                    let read = format!("cb{slot}[({at} >> 2) & 4095u][{at} & 3u]");
+                    if raster { format!("({word} < 16384u ? {read} : 0u)") } else { read }
+                })
+                .collect();
             self.guarded_dword_loads(t, &values);
             for k in 0..n {
                 self.wv(&Opnd::Vgpr(vd + u8::try_from(k).expect("a register offset under 256")), &format!("t{t}_{k}"))?;

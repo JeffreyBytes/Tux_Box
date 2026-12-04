@@ -9,6 +9,45 @@ use crate::rdna2::Opnd;
 use tuxbox_dxil::module::{Attr, BinOp, Cast, Instruction, Predicate, Value};
 
 impl Lowering<'_, '_> {
+    /// A raster offset literal must reach the sample in every lane that uses it.
+    /// The nearest write in byte order can be bypassed by a branch, or can
+    /// cover a different set of lanes from the later sample.
+    fn texel_offset(&self, i: usize, reg: u8) -> Option<u32> {
+        let em = self.em;
+        let value = em.const_vgpr(i, reg)?;
+        if em.ex.stage == crate::Stage::Compute {
+            return Some(value);
+        }
+        let writer = em.insns[..i].iter().rposition(|op| {
+            op.dst.iter().any(|d| {
+                let Opnd::Vgpr(n) = *d else { return false };
+                reg.checked_sub(n).is_some_and(|k| u16::from(k) < crate::hlsl::heap_offsets::result_words(op))
+            })
+        })?;
+        let mov = &em.insns[writer];
+        if mov.mnemonic != "v_mov_b32"
+            || mov.enc != crate::rdna2::Enc::Vop1
+            || mov.op != 1
+            || mov.dst != [Opnd::Vgpr(reg)]
+            || mov.aux.sdwa.is_some()
+            || em.insns[writer + 1..i].iter().any(|op| {
+                // An intersection with the current EXEC only removes lanes.
+                op.dst.contains(&Opnd::ExecLo)
+                    && !(matches!(op.mnemonic.as_str(), "s_and_b32" | "s_and_b64") && op.src.contains(&Opnd::ExecLo))
+            })
+        {
+            return None;
+        }
+        let bypass = em.insns[..writer].iter().any(|op| {
+            if !op.mnemonic.starts_with("s_cbranch_") && op.mnemonic != "s_branch" {
+                return false;
+            }
+            let target = op.pc() + 4 + 4 * op.aux.imm;
+            mov.pc() < target && target <= em.insns[i].pc()
+        });
+        (!bypass).then_some(value)
+    }
+
     /// The handle of image `slot` as the HLSL declares it, and its DXIL
     /// component type.
     pub(super) fn image_handle(&mut self, slot: u32, uav: bool, dim: u32) -> Result<(Value, u8), String> {
@@ -98,7 +137,10 @@ impl Lowering<'_, '_> {
         let em = self.em;
         let ins = &em.insns[i];
         let m = ins.mnemonic.as_str();
-        if m.starts_with("image_sample") || m.starts_with("image_gather") {
+        if m.starts_with("image_sample")
+            || m.starts_with("image_gather")
+            || m == "image_get_lod" && em.ex.stage == crate::Stage::Pixel
+        {
             return self.sample(i, block);
         }
         if m == "image_get_resinfo" {
@@ -380,7 +422,10 @@ impl Lowering<'_, '_> {
         }
         let op = ins.op;
         let gather = (0x40..0x60).contains(&op);
-        if !gather && !(0x20..0x40).contains(&op) {
+        let query = op == 0x60;
+        if query && (dim != 1 || d16 || ins.aux.mask == 0 || ins.aux.mask & !3 != 0)
+            || !query && !gather && !(0x20..0x40).contains(&op)
+        {
             return refuse();
         }
         let (modi, cmp, has_off) = (op & 7, op & 8 != 0, op & 0x10 != 0);
@@ -393,9 +438,6 @@ impl Lowering<'_, '_> {
         } else {
             !(matches!(modi, 2 | 3) && dim == 3)
         };
-        if em.pixel_heap {
-            return refuse();
-        }
         if !supported {
             return refuse();
         }
@@ -429,7 +471,7 @@ impl Lowering<'_, '_> {
             let o = addr_reg(next)?;
             next += 1;
             let Opnd::Vgpr(reg) = o else { return Err("direct: bad offset operand".into()) };
-            match em.const_vgpr(i, reg) {
+            match self.texel_offset(i, reg) {
                 Some(v) => {
                     for (k, slot) in offsets.iter_mut().enumerate().take(noff) {
                         let field = ((v >> (8 * k)) & 0x3f).cast_signed() << 26 >> 26;
@@ -577,6 +619,31 @@ impl Lowering<'_, '_> {
             | Res::CodeTbl => return refuse(),
         };
         let Opnd::Vgpr(vd) = ins.dst[0] else { return Err("direct: bad vdata".into()) };
+        if query {
+            let f = self.dx.op(
+                "dx.op.calculateLOD.f32",
+                f32,
+                &[self.dx.t.handle, self.dx.t.handle, f32, f32, f32, self.dx.t.i1],
+                &[Attr::NoUnwind, Attr::ReadOnly],
+            );
+            let mut dst = u16::from(vd);
+            for component in 0..2 {
+                if ins.aux.mask & (1 << component) == 0 {
+                    continue;
+                }
+                let clamped = self.dx.int(self.dx.t.i1, i64::from(component == 0));
+                let call = self.dx.call(f, 81, &[texture, sampler, coords[0], coords[1], undef_f, clamped]);
+                let value = self.body.push(block, call, Some(f32));
+                let value = self.as_bits(block, value);
+                self.write_vector(
+                    block,
+                    &Opnd::Vgpr(u8::try_from(dst).map_err(|_| "direct: LOD result past v255")?),
+                    value,
+                )?;
+                dst += 1;
+            }
+            return Ok(block);
+        }
         if gather && modi == 4 {
             let channel = match ins.aux.mask {
                 1 => 0,
@@ -985,10 +1052,13 @@ impl Lowering<'_, '_> {
         let w0 = ins.raw.first().copied().unwrap_or(0);
         let w1 = ins.raw.get(1).copied().unwrap_or(0);
         let (a16, d16) = ((w1 >> 30) & 1 != 0, (w1 >> 31) & 1 != 0);
-        if (w0 >> 16) & 3 != 0 || a16 || d16 || em.pixel_heap {
+        if (w0 >> 16) & 3 != 0 || a16 || d16 {
             return Err(format!("direct: heap {m} with TFE, LWE, A16 or D16 not ported"));
         }
         let seen = em.heap_load_ty.get(&i).copied();
+        if em.pixel_heap && !em.pixel_float_texel_loads.contains(&i) {
+            return Err("direct: pixel heap texel load needs a known float view".into());
+        }
         let uint = em.compute_heap && seen == Some([false, true, false]);
         let int = em.compute_heap && seen == Some([false, false, true]);
         let (view, ncoord) = match (dim, uint, int) {

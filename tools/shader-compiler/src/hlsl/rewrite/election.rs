@@ -237,7 +237,7 @@ pub(in crate::hlsl) fn vgpr_def(insns: &[Insn], targets: &BTreeSet<i64>, at: usi
 /// How many of the three source fields a VOP3 opcode reads. A promoted VOP1
 /// reads one and a compare or promoted VOP2 two, except `v_cndmask_b32` and the
 /// carry-in adds and subtracts, which read a mask from the third.
-fn vop3_sources(op: u32) -> usize {
+pub(in crate::hlsl) fn vop3_sources(op: u32) -> usize {
     match op {
         0x101 | 0x128..=0x12a => 3,
         0x000..=0x13f => 2,

@@ -263,16 +263,18 @@ impl Dx {
         self.m.metadata(Metadata::Value(self.t.i32, c))
     }
 
-    /// Versions, shader model, resources and the compute entry, then the
-    /// signed-off container around the bitcode.
-    pub(super) fn finish(mut self, main: FunctionId, threads: [u32; 3], wave: Option<u32>) -> Vec<u8> {
-        let one = self.md_i32(1);
-        let six = self.md_i32(6);
-        let version = self.m.metadata(Metadata::Node(vec![Some(one), Some(six)]));
-        let nine = self.md_i32(9);
-        let valver = self.m.metadata(Metadata::Node(vec![Some(one), Some(nine)]));
-        let cs = self.m.metadata(Metadata::String("cs".into()));
-        let model = self.m.metadata(Metadata::Node(vec![Some(cs), Some(six), Some(six)]));
+    pub(super) fn finish_raster(mut self, main: FunctionId, raster: &tuxbox_dxil::raster::Raster) -> Vec<u8> {
+        let (metadata, bindings) = if self.resources.is_empty() {
+            (None, Vec::new())
+        } else {
+            let one = self.md_i32(1);
+            let (md, bindings, _) = self.resource_metadata(one);
+            (Some(md), bindings)
+        };
+        raster.finish(self.m, main, self.flags, self.features, metadata, &bindings)
+    }
+
+    fn resource_metadata(&mut self, one: MdId) -> (MdId, Vec<Binding>, MdId) {
         let empty = self.m.metadata(Metadata::String(String::new()));
         let eleven = self.md_i32(11);
         let zero = self.md_i32(0);
@@ -429,6 +431,20 @@ impl Dx {
             self.features |= 0x8;
         }
         let bindings: Vec<Binding> = cbv_b.into_iter().chain(sampler_b).chain(srv_b).chain(uav_b).collect();
+        (resources_md, bindings, zero)
+    }
+
+    /// Versions, shader model, resources and the compute entry, then the
+    /// signed-off container around the bitcode.
+    pub(super) fn finish(mut self, main: FunctionId, threads: [u32; 3], wave: Option<u32>) -> Vec<u8> {
+        let one = self.md_i32(1);
+        let six = self.md_i32(6);
+        let version = self.m.metadata(Metadata::Node(vec![Some(one), Some(six)]));
+        let nine = self.md_i32(9);
+        let valver = self.m.metadata(Metadata::Node(vec![Some(one), Some(nine)]));
+        let cs = self.m.metadata(Metadata::String("cs".into()));
+        let model = self.m.metadata(Metadata::Node(vec![Some(cs), Some(six), Some(six)]));
+        let (resources_md, bindings, zero) = self.resource_metadata(one);
         let main_ty = self.m.ty(Type::Function(self.t.void, vec![]));
         let main_ptr = self.m.ty(Type::Pointer(main_ty, 0));
         let main_md = self.m.metadata(Metadata::Value(main_ptr, Value::Function(main)));

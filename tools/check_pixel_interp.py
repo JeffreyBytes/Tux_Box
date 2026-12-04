@@ -93,16 +93,9 @@ def main(argv=None):
                            check=True, timeout=30)
             subprocess.run([a.dxv, blob], check=True, timeout=30)
             shaders[name] = {"hlsl_sha256": sha(hlsl), "dxil_sha256": sha(blob)}
-        # The draw-and-read-back guest of the pixel quad check, with these shaders.
-        guest = (ROOT / "tools/reference/straight-pixel-quads/main.cpp").read_text()
-        old = 'for (const char* shader : {"copy", "inplace"}) {'
-        assert guest.count(old) == 1 and guest.count('"../independent-shaders/context.h"') == 1
-        guest = guest.replace(old, "for (const char* shader : {" + ", ".join(f'"{v}"' for v in variants) + "}) {")
-        guest = guest.replace('"../independent-shaders/context.h"',
-                              '"' + str(ROOT / "tools/reference/independent-shaders/context.h") + '"')
-        (trial / "guest.cpp").write_text(guest)
+        guest = ROOT / "tools/reference/straight-pixel-quads/main.cpp"
         exe, status, fields = run_gpu_guest(
-            trial / "guest.cpp", "pixel-interp.exe", trial, a.work, a.proton, a.prefix, a.provider, a.compiler_dir,
+            guest, "pixel-interp.exe", trial, a.work, a.proton, a.prefix, a.provider, a.compiler_dir,
             extra_env={"TUXBOX_NULL_PIPELINES": "0"})
         for variant in variants:
             path = trial / (variant + "_full.bin")

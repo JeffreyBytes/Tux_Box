@@ -1,13 +1,16 @@
 //! Standalone entry for the direct compute backend.
 use super::*;
 
-/// Direct compute output and the shader model encoded in its container.
-pub struct ComputeDxil {
+/// Direct shader output and the shader model encoded in its container.
+pub struct ShaderDxil {
     /// DXBC container containing the DXIL program.
     pub bytes: Vec<u8>,
     /// Shader model (major, minor).
     pub model: (u32, u32),
 }
+
+/// Standalone compute output.
+pub type ComputeDxil = ShaderDxil;
 
 /// Translate the compute stage to a DXIL container and its shader model.
 /// The preparation and lowering do not run either source-text emitter.
@@ -44,7 +47,7 @@ pub fn translate_compute_dxil(ex: &ShaderExtract, wave32_host: bool) -> Result<C
         return Err("direct: incomplete compute instruction stream".into());
     }
     let lower = |insns| {
-        let prepared = pipeline::prepare_stage(ex, insns, None, &mut false)?
+        let prepared = pipeline::prepare_stage(ex, insns, None, &mut false, false)?
             .ok_or("direct: persistent compute lowering is not supported")?;
         if wave32_host && prepared.em.required_wave_size == Some(64) {
             return Err("direct: this program needs a paired wave64 lowering on a wave32 host".into());

@@ -551,8 +551,11 @@ impl<'a> Emitter<'a> {
                 let dst = d.ok_or("no dst")?;
                 let pattern = off & 255;
                 let lane = pattern & 3;
+                // A disabled source supplies zero. All four lanes participate
+                // in the exchange, then the destination applies its own EXEC.
+                self.line(&format!("uint t{t}src = select((exec_lo & 1u) != 0u, {src}, 0u);"));
+                let src = format!("t{t}src");
                 self.line("#if __SHADER_TARGET_MAJOR >= 6");
-                // Keep reads outside the emulated EXEC predicate so helper lanes participate.
                 if pattern == lane * 0x55 {
                     self.line(&format!("uint t{t}quad = QuadReadLaneAt({src}, {lane});"));
                     self.wv(&dst, &format!("t{t}quad"))?;

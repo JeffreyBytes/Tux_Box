@@ -232,6 +232,7 @@ impl<'a> Emitter<'a> {
         }
         self.msel.clear();
         self.bsel.clear();
+        self.root_sampler_loads.clear();
         self.dsel_loads.clear();
         // Facts held while the analysis was still converging are not proof.
         self.size_reads.clear();
@@ -387,6 +388,14 @@ impl<'a> Emitter<'a> {
     /// through the second one. The register has to select that same parameter.
     pub(in crate::hlsl) fn table_sgpr(&self, location: u32) -> Option<u8> {
         let (parameter, sgpr) = (location >> 16, (location >> 8) & 0xff);
+        if merged_raster(self.ex) {
+            let user = u8::try_from(sgpr).ok()?;
+            let rows = tuxbox_dxbc::compute_table::user_data_records(&self.ex.fssm)?;
+            let mut rows = rows;
+            return user
+                .checked_add(8)
+                .filter(|_| location & 0xff == 4 && rows.any(|[c, _, _, _, loc]| c == 3 && loc == location >> 8));
+        }
         let selected = match self.ex.stage {
             Stage::Compute => sgpr.checked_sub(4),
             Stage::Pixel => sgpr.checked_sub(8),
@@ -494,9 +503,7 @@ impl<'a> Emitter<'a> {
     /// Map an inline root SRV by its physical user argument, not by the
     /// compiler's register number. FSSM's independent user row must
     /// corroborate the used row and PSV before a pipeline root can rename it.
-    fn compute_root_raw_srv(&mut self, sgpr: u8) -> Option<u32> {
-        use crate::meta::RootParamKind;
-        let root = self.ex.root_sig.as_ref()?;
+    fn raw_argument(&self, sgpr: u8) -> Option<(usize, u32, u32)> {
         let mut rows = tuxbox_dxbc::compute_table::records(&self.ex.fssm)?
             .filter(|&[class, _, _, _, loc]| class == 0x100 && (loc >> 8) & 0xff == u32::from(sgpr));
         let [_, offset, register, shape, location] = rows.next()?;
@@ -510,13 +517,41 @@ impl<'a> Emitter<'a> {
         }
         let mut raw =
             self.ex.resources.iter().filter(|p| p.res_type == 4 && p.lower == register && p.upper == register);
-        raw.next()?;
+        let space = raw.next()?.space;
         if raw.next().is_some() {
             return None;
         }
-        let param = root.params.get((location >> 16) as usize)?;
+        Some(((location >> 16) as usize, register, space))
+    }
+
+    /// A standalone vertex binding takes its register and space from PSV.
+    /// A pipeline can rename the same physical root argument for this stage.
+    pub(in crate::hlsl) fn vertex_raw_argument(&self, sgpr: u8) -> Option<(u32, u32)> {
+        use crate::meta::RootParamKind;
+        if self.ex.stage != Stage::Vertex {
+            return None;
+        }
+        let (parameter, register, space) = self.raw_argument(sgpr)?;
+        let Some(root) = &self.ex.root_sig else { return Some((register, space)) };
+        let param = root.params.get(parameter)?;
+        let RootParamKind::Descriptor { kind: 3, register, space } = param.kind else { return None };
+        (root.flags & 2 == 0 && matches!(param.visibility, 0 | 1)).then_some((register, space))
+    }
+
+    fn compute_root_raw_srv(&mut self, sgpr: u8) -> Option<u32> {
+        use crate::meta::RootParamKind;
+        let (parameter, _, _) = self.raw_argument(sgpr)?;
+        let root = self.ex.root_sig.as_ref()?;
+        let param = root.params.get(parameter)?;
         let RootParamKind::Descriptor { kind: 3, register: slot, space } = param.kind else { return None };
-        if param.visibility != 0 || slot >= SPACE_ALIAS {
+        if param.visibility != 0 {
+            return None;
+        }
+        self.bind_raw_srv(slot, space)
+    }
+
+    fn bind_raw_srv(&mut self, slot: u32, space: u32) -> Option<u32> {
+        if slot >= SPACE_ALIAS {
             return None;
         }
         // Do not change the meaning of an already allocated resource name.
@@ -532,6 +567,10 @@ impl<'a> Emitter<'a> {
     pub(in crate::hlsl) fn root_raw_srv(&mut self, sgpr: u8) -> Option<Res> {
         if self.ex.stage == Stage::Compute && self.ex.root_sig.is_some() {
             return self.compute_root_raw_srv(sgpr).map(|slot| Res::Raw(slot, false));
+        }
+        if self.ex.stage == Stage::Vertex && self.ex.root_sig.is_some() {
+            let (slot, space) = self.vertex_raw_argument(sgpr)?;
+            return self.bind_raw_srv(slot, space).map(|name| Res::Raw(name, false));
         }
         let mut rows = tuxbox_dxbc::compute_table::records(&self.ex.fssm)?
             .filter(|&[class, _, _, _, loc]| class == 0x100 && (loc >> 8) & 0xff == u32::from(sgpr));
@@ -711,6 +750,10 @@ impl<'a> Emitter<'a> {
         }
         if self.ex.stage == Stage::Compute && self.ex.root_sig.is_some() {
             return self.compute_root_raw_srv(root).map(|slot| (u16::from(base), slot));
+        }
+        if self.ex.stage == Stage::Vertex && self.ex.root_sig.is_some() {
+            let (slot, space) = self.vertex_raw_argument(root)?;
+            return self.bind_raw_srv(slot, space).map(|name| (u16::from(base), name));
         }
         let [binding] = &self.ex.resources[..] else {
             return None;

@@ -30,9 +30,9 @@ class Check:
     the option that takes it.
     """
 
-    def __init__(self, tool, *, emitter=None, capture=None, llvm=False, dxc=False, extra=()):
+    def __init__(self, tool, *, emitter=None, capture=None, llvm=False, dxc=False, dxv=False, extra=()):
         self.tool, self.emitter, self.capture = tool, emitter, capture
-        self.llvm, self.dxc, self.extra = llvm, dxc, extra
+        self.llvm, self.dxc, self.dxv, self.extra = llvm, dxc, dxv, extra
 
 
 def assembled(tool, *extra):
@@ -114,6 +114,7 @@ CHECKS = {
     "direct-sample-lod": Check("check_image_ops", capture=("direct_compute_sample_lod_for_the_gpu_check", "--direct")),
     "image-ops": Check("check_image_ops", capture=("image_ops_for_the_gpu_check", "--hlsl")),
     "image-d16-integer": Check("check_image_ops", capture=("integer_d16_images_for_the_gpu_check", "--hlsl")),
+    "direct-raster": Check("check_direct_raster", emitter="xshader", dxv=True),
     "direct-heap-bitmap": Check("check_direct_heap_bitmap", emitter="xshader", dxc=True),
     "direct-readlane-loop": Check("check_direct_readlane_loop", emitter="xshader", llvm=True, dxc=True),
     "direct-heap-stride": Check("check_direct_heap_stride", emitter="xshader", dxc=True),
@@ -178,12 +179,13 @@ def command_for(name, emitters, tools, host, work):
         command += ["--emitter", str(emitters[check.emitter])]
     if check.capture:
         command += [check.capture[1], str(capture_path(name, work))]
-        if check.capture[1] == "--direct" and not check.dxc:
-            command += ["--dxv", str(tools["dxv"])]
+
     if check.llvm:
         command += ["--llvm-mc", str(tools["llvm-mc"])]
     if check.dxc:
-        command += ["--dxc", str(tools["dxc"]), "--dxv", str(tools["dxv"])]
+        command += ["--dxc", str(tools["dxc"])]
+    if check.dxc or check.dxv or (check.capture and check.capture[1] == "--direct"):
+        command += ["--dxv", str(tools["dxv"])]
     for option, value in host.items():
         command += [f"--{option}", str(value)]
     return command + ["--work", str(work / name), "--output", str(work / f"{name}.json")]

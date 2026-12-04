@@ -21,8 +21,12 @@ from tools.frosty_gpu_guest import run_gpu_guest
 
 SRC = ROOT / "tools/reference/mesh"
 COUNTS = (3, 67, 128, 0, 129)
-CASES = tuple(f"{name}-{count}" for count in COUNTS for name in ("plain", "swizzle")) + ("bad-index", "half-3", "half-67", "half-128",
-                                                                                         "loop-3", "loop-67", "loop-128", "lds-128", "own-3", "wide-128", "widest-128")
+SOURCE_CASES = tuple(f"{name}-{count}" for count in COUNTS for name in ("plain", "swizzle")) + ("bad-index", "half-3", "half-67", "half-128",
+                                                                                         "loop-3", "loop-67", "loop-128", "lds-128", "own-3", "wide-128", "widest-128",
+                                                                                         "bound-3", "bound-raw-3", "bound-constants-3", "clip-attributes-3", "scratch-3", "branch-3", "branch-67", "bound-first-3")
+
+DIRECT_CASES = (*(f"plain-{count}" for count in COUNTS), "bad-index", "wide-128", "widest-128", "bound-3", "bound-raw-3", "bound-constants-3", "clip-attributes-3", "scratch-3", "branch-3", "branch-67", "bound-first-3")
+CASES = (*SOURCE_CASES, *("direct-" + case for case in DIRECT_CASES))
 
 # Groups of 128 vertices with this many three-component elements beside their
 # position: 58 components (29,696 bytes), and 64 components, exactly the
@@ -51,7 +55,7 @@ v_add_f32 v21, s49, v21
 s_cmp_eq_u32 s20, 0"""
 
 
-def program(count, swizzle=False, bad_index=False, half=False, loop=False, lds=False, own=False, wide=0):
+def program(count, swizzle=False, bad_index=False, half=False, loop=False, lds=False, own=False, wide=0, bound=False, clip_attributes=False, scratch=False, branch=False, first_load=False):
     first = {67: 64, 128: 125}.get(count, 0)
     src = (SRC / "translated_shared_count.s").read_text()
     src = "\n".join(line for line in src.splitlines() if not line.startswith("//"))
@@ -61,6 +65,41 @@ def program(count, swizzle=False, bad_index=False, half=False, loop=False, lds=F
     src = src.replace("v_mov_b32 v27, 0x00200400", f"v_mov_b32 v27, {packed:#x}")
     src = src.replace("v_cmp_eq_u32 vcc, 2, v1", f"v_cmp_eq_u32 vcc, {first + 2}, v1")
     src = src.replace("v_cmp_eq_u32 vcc, 1, v1", f"v_cmp_eq_u32 vcc, {first + 1}, v1")
+    if bound:
+        # The root SRV contributes the word at byte four. Two root constants
+        # complete the far corner. Either binding alone can collapse the triangle.
+        reads = """s_mov_b32 s24, s8
+s_mov_b32 s25, s9
+s_or_b32 s25, s25, 0x10000
+s_mov_b32 s26, -1
+s_mov_b32 s27, 0x11014fac
+s_buffer_load_dword s28, s[24:27], 4
+s_waitcnt lgkmcnt(0)
+v_mov_b32 v28, s28
+v_add_f32 v28, s14, v28
+v_add_f32 v28, s15, v28
+"""
+        if first_load:
+            reads = reads.replace("s_buffer_load_dword s28, s[24:27], 4\ns_waitcnt lgkmcnt(0)",
+                                  "v_mov_b32 v28, 4\nbuffer_load_dword v28, v28, s[24:27], 0 offen\n"
+                                  "s_waitcnt vmcnt(0)\nv_readfirstlane_b32 s28, v28")
+        src = src.replace("s_mov_b32 s20,", reads + "s_mov_b32 s20,").replace("-1.0, 3.0, vcc", "-1.0, v28, vcc")
+    if branch:
+        # Each guest wave chooses its own shift. Subtract the shift for the
+        # wave holding all three live vertices and check the resulting coverage.
+        expected = "-1.0" if first == 0 else "-2.0"
+        select = ("s_mov_b64 s[40:41], exec\ns_cmp_eq_u32 s1, 0\ns_cbranch_scc0 2\ns_mov_b32 s30, 1.0\n"
+                  "s_branch 1\ns_mov_b32 s30, 2.0\nv_add_f32 v21, s30, v21\n"
+                  f"v_add_f32 v21, {expected}, v21\ns_mov_b64 exec, s[40:41]\n"
+                  "s_cmp_eq_u32 s40, -1\ns_cselect_b32 s42, 0, 2.0\nv_add_f32 v21, s42, v21\n"
+                  "s_cmp_eq_u32 s41, -1\ns_cselect_b32 s42, 0, 2.0\nv_add_f32 v21, s42, v21\n")
+        src = src.replace("s_cmp_eq_u32 s20, 0", select + "s_cmp_eq_u32 s20, 0")
+    if scratch:
+        # The two separate 32-bit scratch values determine the live vertex count.
+        src = src.replace("s_mov_b32 s20, 3", "s_setreg_imm32_b32 hwreg(20), 0x12340008\n"
+                          "s_setreg_imm32_b32 hwreg(21), 0x12340005\n"
+                          "s_getreg_b32 s28, hwreg(20)\ns_getreg_b32 s29, hwreg(21)\n"
+                          "s_sub_i32 s20, s28, s29")
     if swizzle:
         # XOR1 before XOR1 exchange restores the group index. An identity
         # exchange instead makes the first triangle degenerate.
@@ -119,9 +158,19 @@ s_mov_b64 exec, s[44:45]
         src = src.replace("v_cmp_eq_u32 vcc, 1, v1", "v_cmp_eq_u32 vcc, 1, v64")
     if wide:
         # One parameter for each of the `wide` elements after the position, each two dwords.
+        tags = "\n".join(f"v_mov_b32 v{30+n}, {struct.unpack('<I', struct.pack('<f', n + 1))[0]:#x}"
+                         for n in range(wide))
+        src = src.replace("s_cmp_eq_u32 s20, 0", tags + "\ns_cmp_eq_u32 s20, 0")
         position = "s_cbranch_execz 2\nexp pos0 v21,v22,v23,v24 done"
         src = src.replace(position, f"s_cbranch_execz {2 + 2 * wide}\nexp pos0 v21,v22,v23,v24 done\n"
-                          + "\n".join(f"exp param{n} v21,v22,v23,off" for n in range(wide)))
+                          + "\n".join(f"exp param{n} v21,v22,v{30+n},off" for n in range(wide)))
+    if clip_attributes:
+        # Two signature registers share PARAM0. Its first word packs 1 and
+        # -2. Each row also has a third component. POS1 clips the left half.
+        src = src.replace("s_cmp_eq_u32 s20, 0", "v_mov_b32 v30, 0xc0003c00\nv_mov_b32 v31, 0x3800\nv_mov_b32 v32, 0x42004000\nv_mov_b32 v33, 0x4400\ns_cmp_eq_u32 s20, 0")
+        src = src.replace("s_cbranch_execz 2\nexp pos0 v21,v22,v23,v24 done",
+                          "s_cbranch_execz 6\nexp pos0 v21,v22,v23,v24\n"
+                          "exp pos1 v24,v21,off,off done\nexp param0 v30,v31,v32,v33")
     return src + "\n"
 
 
@@ -142,19 +191,37 @@ def assemble(llvm, src):
     return words
 
 
-def shader(words, shared_bytes=0, wide=0):
+def shader(words, shared_bytes=0, wide=0, bound=False, clip_attributes=False):
     elements = [("SV_Position", 0, 1, 3, 0, 15, 0)]
     elements += [("TEXCOORD", n, 0, 3, n + 1, 7, 0) for n in range(wide)]
+    if clip_attributes:
+        elements += [("TEXCOORD", 0, 0, 6, 1, 7, 0), ("TEXCOORD", 1, 0, 6, 2, 7, 0),
+                     ("SV_ClipDistance", 0, 2, 3, 3, 3, 0)]
     info = bytearray(48)
     struct.pack_into("<I", info, 0, shared_bytes)
     info[24], info[27] = 13, 2
     struct.pack_into("<HH", info, 12, 128, 128)
     struct.pack_into("<3I", info, 36, 128, 1, 1)
-    return container(0xd0065, image(7, words), [
-        (b"OSGN", signature(elements)),
-        (b"PSV0", pack([48]) + info + pack([0])),
-        (b"RTS0", pack([1, 0, 24, 0, 24, 0])),
+    if bound:
+        # The first root parameter belongs to the pixel stage.
+        root = pack([1, 3, 24, 0, 0, 0, 4, 5, 60, 3, 7, 68, 1, 7, 76, 0, 0, 9, 3, 33, 1, 2])
+        user = [[1, 0, 2, 9, 0x100], [0, 0, 2, 33, 0x206]]
+        used = [[0x100, 0, 9, 1, 0x10004], [2, 0, 33, 0, 0x20604]]
+        resources = pack([2, 16, 4, 3, 9, 9, 2, 1, 33, 33])
+    else:
+        root, user, used, resources = pack([1, 0, 24, 0, 24, 0]), (), (), pack([0])
+    return container(0xd0065, image(7, words, user, used), [
+        (b"OSGN", signature(elements)), (b"PSV0", pack([48]) + info + resources), (b"RTS0", root),
     ])
+
+
+def varying_pixel(count):
+    fields = " ".join(f"float3 t{n}:TEXCOORD{n};" for n in range(count))
+    checks = " && ".join(f"all(abs(i.t{n}.xy-xy)<0.0001) && i.t{n}.z=={n+1}.0" for n in range(count))
+    return ("RWByteAddressBuffer outputColor:register(u0); struct Inputs {float4 p:SV_Position;" + fields
+            + "}; void main(Inputs i) {float2 xy=float2(i.p.x*0.25-1,1-i.p.y*0.25);"
+            + f"uint ok=({checks})?0x2468ace0u:0xdeadu;"
+            + "outputColor.Store(4*(uint(i.p.x)+uint(i.p.y)*8),ok);}")
 
 
 def validate(status, fields, adapter):
@@ -176,16 +243,19 @@ def main():
     hashes = {}
     with TemporaryDirectory(dir=a.work) as tmp:
         trial = Path(tmp)
-        for case in CASES:
+        for case in SOURCE_CASES:
             bad = case == "bad-index"
-            count = 3 if bad else int(case.split("-")[1])
+            count = 3 if bad else int(case.split("-")[-1])
             source = trial / (case + ".dxbc")
             lds = case.startswith("lds")
             wide = WIDE.get(case.split("-")[0], 0)
+            bound = case.startswith("bound-")
+            clip_attributes = case == "clip-attributes-3"
             source.write_bytes(shader(assemble(a.llvm_mc, program(count, case.startswith("swizzle"), bad, case.startswith("half"),
                                                                   case.startswith("loop"), lds, case.startswith("own"),
-                                                                  wide)),
-                                      512 if lds else 0, wide))
+                                                                  wide, bound, clip_attributes, case == "scratch-3",
+                                                                  case.startswith("branch-"), case == "bound-first-3")),
+                                      512 if lds else 0, wide, bound, clip_attributes))
             hlsl = trial / (case + ".hlsl")
             profile = trial / (case + ".profile")
             dxil = trial / (case + ".cso")
@@ -197,6 +267,14 @@ def main():
                            check=True, timeout=30)
             subprocess.run([a.dxv, dxil], check=True, timeout=30)
             hashes[case] = hashlib.sha256(source.read_bytes()).hexdigest()
+            if case in DIRECT_CASES:
+                unsigned = trial / (case + ".direct")
+                signed = trial / ("direct-" + case + ".cso")
+                subprocess.run([a.emitter, source, "--dxil-out", unsigned, "--profile-out", profile],
+                               check=True, timeout=30)
+                if profile.read_text() != "ms_6_6":
+                    raise ValueError("unexpected direct mesh profile")
+                subprocess.run([a.dxv, unsigned, "-o", signed], check=True, timeout=30)
         ps = trial / "pixel.hlsl"
         ps.write_text("RWByteAddressBuffer outputColor:register(u0); "
                       "void main(float4 position:SV_Position) { uint2 xy=uint2(position.xy); "
@@ -204,6 +282,16 @@ def main():
         subprocess.run([a.dxc, "-T", "ps_6_0", "-E", "main", "-O3", "-Fo", trial/"pixel.cso", ps],
                        check=True, timeout=30)
         subprocess.run([a.dxv, trial/"pixel.cso"], check=True, timeout=30)
+        for name, count in WIDE.items():
+            ps.write_text(varying_pixel(count))
+            subprocess.run([a.dxc, "-T", "ps_6_0", "-Fo", trial / (name + "-pixel.cso"), ps], check=True, timeout=30)
+        clip_pixel = trial / "clip-pixel.hlsl"
+        clip_pixel.write_text("RWByteAddressBuffer outputColor:register(u0);"
+                              "void main(float4 p:SV_Position,float3 a:TEXCOORD0,float3 b:TEXCOORD1){"
+                              "outputColor.Store(4*(uint(p.x)+uint(p.y)*8),"
+                              "all(a==float3(1,-2,0.5)) && all(b==float3(2,3,4)) ? 0x2468ace0u : 0u);}")
+        subprocess.run([a.dxc, "-T", "ps_6_6", clip_pixel, "-Fo", trial / "clip-pixel.cso"], check=True, timeout=30)
+        subprocess.run([a.dxv, trial / "clip-pixel.cso"], check=True, timeout=30)
         _, status, fields = run_gpu_guest(SRC/"translated_guest.cpp", "translated-mesh.exe", trial,
             a.work, a.proton, a.prefix, a.provider, a.compiler_dir,
             extra_env={"TUXBOX_NULL_PIPELINES": "0"})

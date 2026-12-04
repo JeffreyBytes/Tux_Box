@@ -110,14 +110,22 @@ fn a_name_ignores_the_addresses_its_stream_holds() {
     second[8..16].copy_from_slice(&0xdead_beefusize.to_le_bytes());
     let stages = [(0usize, 8usize, &code[..])];
     assert_eq!(
-        fingerprint(&first, &stages, &[8]),
-        fingerprint(&second, &stages, &[8]),
+        fingerprint(&first, &stages, &[8], None),
+        fingerprint(&second, &stages, &[8], None),
         "two runs that record one pipeline must share its record"
+    );
+    assert_ne!(
+        fingerprint(&first, &stages, &[8], Some((b"root A", false))),
+        fingerprint(&first, &stages, &[8], Some((b"root B", false)))
+    );
+    assert_ne!(
+        fingerprint(&first, &stages, &[8], Some((b"root A", false))),
+        fingerprint(&first, &stages, &[8], Some((b"root A", true)))
     );
     let other = b"different";
     assert_ne!(
-        fingerprint(&first, &stages, &[8]),
-        fingerprint(&first, &[(0, 8, &other[..])], &[8]),
+        fingerprint(&first, &stages, &[8], None),
+        fingerprint(&first, &[(0, 8, &other[..])], &[8], None),
         "a changed shader must get its own record"
     );
 }

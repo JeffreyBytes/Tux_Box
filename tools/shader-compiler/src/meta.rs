@@ -8,6 +8,15 @@ pub(crate) fn pixel_depth_before_shader(fssm: &[u8]) -> bool {
 }
 
 fn pixel_depth_control(fssm: &[u8]) -> Option<u32> {
+    Some(u32::from_le_bytes(*pixel_descriptor(fssm)?.get(0x18c..)?.first_chunk()?))
+}
+
+/// FSSM 1.1 pixel descriptor flags. Bit 5 distinguishes the narrow EXEC ABI.
+pub(crate) fn pixel_wave32(fssm: &[u8]) -> bool {
+    pixel_descriptor(fssm).and_then(|d| d.get(0x14)).is_some_and(|b| b & 0x20 != 0)
+}
+
+fn pixel_descriptor(fssm: &[u8]) -> Option<&[u8]> {
     if fssm.get(..8)? != b"FSSM\x01\x01\0\0" {
         return None;
     }
@@ -16,8 +25,7 @@ fn pixel_depth_control(fssm: &[u8]) -> Option<u32> {
         return None;
     }
     let offset = u64::from_le_bytes(*image.get(0x30..)?.first_chunk()?);
-    let descriptor = image.get(usize::try_from(offset).ok()?..)?;
-    Some(u32::from_le_bytes(*descriptor.get(0x18c..)?.first_chunk()?))
+    image.get(usize::try_from(offset).ok()?..)
 }
 
 /// The PS configuration in FSSM 1.1 carries SPI_PS_INPUT_ENA at 0x248.
@@ -35,7 +43,7 @@ pub(crate) fn pixel_system_vgpr(fssm: &[u8], input: PixelSystemInput) -> Option<
     (enabled & (1 << bit) != 0).then(|| packed_pixel_vgpr(enabled, bit))
 }
 
-fn ps_input_enable(fssm: &[u8]) -> Option<u32> {
+pub(crate) fn ps_input_enable(fssm: &[u8]) -> Option<u32> {
     if fssm.get(..8)? != b"FSSM\x01\x01\0\0" {
         return None;
     }

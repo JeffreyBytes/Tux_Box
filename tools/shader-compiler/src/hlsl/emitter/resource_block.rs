@@ -651,6 +651,7 @@ impl<'a> Emitter<'a> {
                                     sym.remove(&(d + k));
                                     written.insert(d + k);
                                 }
+                                self.root_sampler_loads.insert(idx, (table, index));
                                 sym.insert(d, Sym::HeapSampler(index));
                                 continue;
                             }

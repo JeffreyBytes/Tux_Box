@@ -1,6 +1,7 @@
 //! Prepared desktop replacements for stripped Xbox shader containers.
 //! The host publishes a validated translation under the SHA-256 of all bytes
 //! in the original guest shader. Portable input never opens the cache.
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 mod compile;
 mod narrow_waves;
@@ -385,52 +386,28 @@ pub(super) enum MeshRoot {
     Strided,
 }
 
-/// The Xbox source a mesh stage was translated from: the precompiled original
-/// when one exists, otherwise its pipeline-root variant (see `mesh_stage`).
-/// Under a pipeline root that gains more than the title's, the request on that
-/// root (see `mesh_stage`).
-pub(super) fn mesh_link_source(shader: &[u8], root: Option<&[u8]>, gains: MeshRoot) -> Vec<u8> {
-    if gains != MeshRoot::Title
-        && let Some(request) = root.and_then(|root| mapped_request(shader, root, gains))
-    {
-        return request;
-    }
-    if let Some(source) = source_digest(shader)
-        && portable_shader("by_source", &source, Stage::Mesh).is_some()
-    {
-        return shader.to_vec();
-    }
-    root.and_then(|root| with_root(shader, root)).unwrap_or_else(|| shader.to_vec())
+/// A reflected root is the serialized layout selected for this pipeline,
+/// including any mesh register rewrites, pixel mirrors and paging tables.
+#[derive(Clone, Copy)]
+pub(super) enum MeshStageRoot<'a> {
+    Guest(Option<&'a [u8]>),
+    Reflected(&'a [u8]),
 }
 
-/// The request for `shader` under a pipeline root that gains the resource
-/// index map (descriptor paging): its request on the declared `root`, with the
-/// map appended to that root. Derived, not rebuilt, so that the requests a
-/// launch recorded can be prepared offline byte for byte. With
-/// `MeshRoot::Strided` the heap's buffer stride table follows the map.
-fn mapped_request(shader: &[u8], root: &[u8], gains: MeshRoot) -> Option<Vec<u8>> {
-    let declared = match with_root(shader, root) {
-        Some(request) => request,
-        // `with_root` keeps a program that already carries this root.
-        None if tuxbox_dxbc::Dxbc::parse(shader).ok().and_then(|dxbc| {
-            let part = dxbc.chunk(b"RTS0")?;
-            shader.get(part.offset..part.offset + part.size).map(|embedded| embedded == root)
-        }) == Some(true) =>
-        {
-            shader.to_vec()
+pub(super) fn mesh_request<'a>(shader: &'a [u8], root: &[u8]) -> Option<Cow<'a, [u8]>> {
+    let dxbc = tuxbox_dxbc::Dxbc::parse(shader).ok()?;
+    if let Some(embedded) = dxbc.chunk(b"RTS0") {
+        if shader.get(embedded.offset..embedded.offset + embedded.size)? == root {
+            return Some(Cow::Borrowed(shader));
         }
-        None => return None,
-    };
-    let mapped = tuxbox_dxbc::rootsig::with_index_map(&declared).ok()?;
-    if gains == MeshRoot::Strided { tuxbox_dxbc::rootsig::stride_table_variant(&mapped) } else { Some(mapped) }
+        return replace_mesh_root(shader, root, &dxbc, embedded).map(Cow::Owned);
+    }
+    with_root(shader, root).map(Cow::Owned)
 }
 
-/// Whether the translator refused this mesh or amplification program on the
-/// root with the index map only for want of each heap slot's buffer stride (a
-/// heap-indexed IDXEN access). The root with the stride table appended can
-/// then express it (see `mesh_table::chosen`).
+/// Look up the refusal for the very root that the mapped attempt used.
 pub(super) fn mesh_refused_for_strides(shader: &[u8], root: &[u8]) -> bool {
-    mapped_request(shader, root, MeshRoot::Mapped)
+    mesh_request(shader, root)
         .and_then(|request| source_digest(&request))
         .and_then(|key| compile::refusal_reason(&key))
         .is_some_and(|reason| reason.contains("needs the console descriptor stride"))
@@ -705,48 +682,37 @@ fn portable_wave_range_ignores_xbox_and_unconstrained_shaders() {
     assert_eq!(portable_wave_range(&xbox), None);
 }
 
-/// Console mesh stages always use a DXIL container. Resolve stripped programs
-/// before the host call and require portable replacements to match the stage.
-/// Where the pipeline root gains the resource index map under descriptor
-/// paging, or the stride table with it, the request is the one on `root` with
-/// what `gains` names appended.
-pub(super) fn mesh_stage(
-    shader: &[u8],
+pub(super) struct MeshTranslation<'a> {
+    pub source: Cow<'a, [u8]>,
+    pub code: Vec<u8>,
+}
+
+/// Keep the exact request alongside the bytecode so a later mesh/pixel link
+/// uses the same bindings, even if another request is prepared in the meantime.
+pub(super) fn mesh_stage<'a>(
+    shader: &'a [u8],
     expected: Stage,
-    root: Option<&[u8]>,
-    gains: MeshRoot,
-) -> Result<Option<Vec<u8>>, HRESULT> {
+    root: MeshStageRoot<'_>,
+) -> Result<Option<MeshTranslation<'a>>, HRESULT> {
     match shader_code(shader) {
         Some((stage, ShaderCode::Portable)) if stage == expected => Ok(None),
         Some((stage, ShaderCode::Xbox)) if stage == expected => {
-            let Some(root) = root else {
-                return translate(shader, stage).map(Some).ok_or(E_NOTIMPL);
-            };
-            if gains != MeshRoot::Title {
-                // Precompiled replacements of the original cannot read the map.
-                let request = mapped_request(shader, root, gains).ok_or(E_INVALIDARG)?;
-                return translate(&request, stage).map(Some).ok_or(E_NOTIMPL);
-            }
-            let dxbc = tuxbox_dxbc::Dxbc::parse(shader).map_err(|_| E_INVALIDARG)?;
-            if let Some(embedded) = dxbc.chunk(b"RTS0") {
-                if &shader[embedded.offset..embedded.offset + embedded.size] == root {
-                    return translate(shader, stage).map(Some).ok_or(E_NOTIMPL);
-                }
-                // A PSO root overrides the embedded layout. A replacement keyed only
-                // by the original shader would resolve registers against the wrong root.
-                let variant = replace_mesh_root(shader, root, &dxbc, embedded).ok_or(E_INVALIDARG)?;
-                return translate(&variant, stage).map(Some).ok_or(E_NOTIMPL);
-            }
-            // Preserve explicit precompiled replacements indexed by the
-            // original bytecode. On-demand answers include the pipeline root.
-            if let Some(source) = source_digest(shader)
-                && let Some(compiled) = read_portable("by_source", &source, stage)
+            if let MeshStageRoot::Guest(Some(_)) = root
+                && tuxbox_dxbc::Dxbc::parse(shader).is_ok_and(|dxbc| dxbc.chunk(b"RTS0").is_none())
+                && let Some(key) = source_digest(shader)
+                && let Some(code) = read_portable("by_source", &key, stage)
             {
-                stage.report(&source, true);
-                return Ok(Some(compiled));
+                stage.report(&key, true);
+                return Ok(Some(MeshTranslation { source: Cow::Borrowed(shader), code }));
             }
-            let rooted = with_root(shader, root).ok_or(E_INVALIDARG)?;
-            translate(&rooted, stage).map(Some).ok_or(E_NOTIMPL)
+            let source = match root {
+                MeshStageRoot::Guest(None) => Cow::Borrowed(shader),
+                MeshStageRoot::Guest(Some(root)) | MeshStageRoot::Reflected(root) => {
+                    mesh_request(shader, root).ok_or(E_INVALIDARG)?
+                }
+            };
+            let code = translate(&source, stage).ok_or(E_NOTIMPL)?;
+            Ok(Some(MeshTranslation { source, code }))
         }
         _ => Err(E_INVALIDARG),
     }

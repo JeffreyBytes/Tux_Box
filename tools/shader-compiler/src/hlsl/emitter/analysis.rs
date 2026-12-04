@@ -2,7 +2,7 @@
 use super::*;
 
 impl<'a> Emitter<'a> {
-    /// Standard adjacent P1/P2 pairs consume the rasterizer's interpolant. A shader
+    /// Standard P1/P2 pairs consume the rasterizer's interpolant. A shader
     /// that reads the partial term or provides its own weights needs the vertex values.
     pub(in crate::hlsl) fn classify_interpolation(&mut self) {
         let mut smooth = BTreeSet::new();
@@ -20,9 +20,8 @@ impl<'a> Emitter<'a> {
             self.insns.iter().any(|i| i.enc == Enc::Sopp && Self::branch_cond(i.op).is_some() && i.aux.imm < 0);
         let mut original = [!(has_back_edge && self.insns.iter().any(writes_weight)); 2];
         let mut original_weights = !(has_back_edge && self.insns.iter().any(writes_weight));
-        let mut i = 0;
-        while i < self.insns.len() {
-            let ins = &self.insns[i];
+        let mut matched_ends = BTreeSet::new();
+        for (i, ins) in self.insns.iter().enumerate() {
             if ins.enc == Enc::Vop3
                 && matches!(ins.mnemonic.as_str(), "v_interp_p1ll_f16" | "v_interp_p1lv_f16" | "v_interp_p2_f16")
                 && ins.raw.len() > 1
@@ -39,22 +38,13 @@ impl<'a> Emitter<'a> {
                     self.flat_attrs.insert(attr);
                 } else {
                     smooth.insert(attr);
-                    let paired = ins.op == 0
+                    if ins.op == 0
                         && ins.src == [Opnd::Vgpr(0)]
                         && original_weights
-                        && self.insns.get(i + 1).is_some_and(|p| {
-                            p.enc == Enc::Vinterp
-                                && p.op == 1
-                                && p.src == [Opnd::Vgpr(1)]
-                                && !targets.contains(&(p.pc()))
-                                && p.dst == ins.dst
-                                && p.aux.imm == ins.aux.imm
-                                && p.aux.imm2 == ins.aux.imm2
-                                && ins.dst != [Opnd::Vgpr(1)]
-                        });
-                    if paired {
-                        i += 1;
-                    } else {
+                        && let Some(end) = center_pair_end(&self.insns[i + 1..], ins, &targets)
+                    {
+                        matched_ends.insert(end);
+                    } else if !matched_ends.remove(&ins.pc()) {
                         self.pulled_attrs.insert(attr);
                     }
                 }
@@ -65,7 +55,6 @@ impl<'a> Emitter<'a> {
                     *kept &= !ins.dst.contains(&Opnd::Vgpr(n));
                 }
             }
-            i += 1;
         }
         self.pulled_attrs.extend(self.flat_attrs.intersection(&smooth));
     }
@@ -347,6 +336,7 @@ impl<'a> Emitter<'a> {
         }
         // Typed loads through the heap, per instruction: a vertex program fetches its index
         // buffer this way. Every path must agree.
+        let mut pixel_float_texel_loads = BTreeSet::new();
         self.heap_load_ty = (0..n)
             .filter(|&i| {
                 (self.ex.stage == Stage::Vertex
@@ -362,6 +352,7 @@ impl<'a> Emitter<'a> {
             .filter_map(|i| {
                 let Some(&Opnd::Vgpr(vd)) = self.insns[i].dst.first() else { return None };
                 let mut seen = [false; 3];
+                let mut untyped = false;
                 let at: HashMap<i64, usize> = self.insns.iter().enumerate().map(|(k, x)| (x.pc(), k)).collect();
                 let channels = match self.insns[i].enc {
                     Enc::Mimg => image_data_registers(&self.insns[i]),
@@ -400,7 +391,10 @@ impl<'a> Emitter<'a> {
                             None if follows(&u.mnemonic) => None,
                             None if u.mnemonic.ends_with("_u32") => Some(1),
                             // An export or an operation without a type proves nothing.
-                            None => Some(0),
+                            None => {
+                                untyped = true;
+                                Some(0)
+                            }
                         };
                         if let Some(c) = verdict {
                             seen[c] = true;
@@ -482,9 +476,13 @@ impl<'a> Emitter<'a> {
                         }
                     }
                 }
+                if self.pixel_heap && !untyped && seen == [true, false, false] {
+                    pixel_float_texel_loads.insert(i);
+                }
                 Some((i, seen))
             })
             .collect();
+        self.pixel_float_texel_loads = pixel_float_texel_loads;
         self.heap_store_ty = (0..n)
             .filter(|&i| {
                 matches!(self.res.get(&i).and_then(|v| v.first()), Some(Res::HeapTexture(..)))
@@ -876,6 +874,49 @@ fn unread_source(ins: &Insn, at: usize) -> bool {
         | Enc::Exp
         | Enc::Unknown => false,
     }
+}
+
+/// Find the matching P2 without crossing an entry point, changing the active
+/// lanes or losing the partial result. Other channels may start and finish
+/// between the two halves, as may operations on unrelated registers.
+fn center_pair_end(tail: &[Insn], first: &Insn, targets: &BTreeSet<i64>) -> Option<i64> {
+    let [partial @ Opnd::Vgpr(_)] = first.dst.as_slice() else { return None };
+    if *partial == Opnd::Vgpr(1) {
+        return None;
+    }
+    for ins in tail {
+        if targets.contains(&ins.pc()) {
+            return None;
+        }
+        if ins.enc == Enc::Vinterp && ins.op == 1 && ins.dst == first.dst {
+            return (ins.src == [Opnd::Vgpr(1)] && ins.aux.imm == first.aux.imm && ins.aux.imm2 == first.aux.imm2)
+                .then(|| ins.pc());
+        }
+        if ins.src.contains(partial) || ins.dst.contains(partial) || ins.dst.contains(&Opnd::Vgpr(1)) {
+            return None;
+        }
+        // Only single-word vector operations with explicit inputs, or scalar
+        // work that cannot write EXEC, can leave a pending partial intact.
+        let safe = if ins.enc == Enc::Vinterp {
+            ins.op <= 1
+        } else if ins.enc == Enc::Smem && (ins.op <= 4 || (8..=12).contains(&ins.op)) {
+            matches!(ins.dst.as_slice(), [Opnd::Sgpr(r)] if u32::from(*r) + (1 << (ins.op % 8)) <= 106)
+        } else {
+            match ins.mnemonic.as_str() {
+                "s_nop" | "v_nop" | "s_waitcnt" => true,
+                "s_mov_b32" | "s_movk_i32" | "s_brev_b32" => matches!(ins.dst.as_slice(), [Opnd::Sgpr(0..=105)]),
+                "v_mov_b32" | "v_mul_legacy_f32" | "v_fma_f32" | "v_fmac_f32" | "v_cndmask_b32" => {
+                    matches!(ins.dst.as_slice(), [Opnd::Vgpr(_)])
+                }
+                "v_cmp_le_f32" => ins.dst == [Opnd::VccLo],
+                _ => false,
+            }
+        };
+        if !safe {
+            return None;
+        }
+    }
+    None
 }
 
 #[cfg(test)]

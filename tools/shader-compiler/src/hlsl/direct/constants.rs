@@ -9,7 +9,7 @@ use crate::rdna2::{Insn, Opnd};
 use tuxbox_dxil::module::{Attr, BinOp, Instruction, Predicate, Value};
 
 /// The SGPR-like register an SMEM SOFFSET code names; `None` for no offset.
-fn soffset(code: u32) -> Result<Option<Opnd>, String> {
+pub(super) fn soffset(code: u32) -> Result<Option<Opnd>, String> {
     Ok(Some(match code {
         0..=105 => Opnd::Sgpr(u8::try_from(code).expect("0..=105")),
         106 => Opnd::VccLo,

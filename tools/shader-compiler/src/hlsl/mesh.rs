@@ -35,6 +35,35 @@ fn components(sig: &[SigElement]) -> usize {
     sig.iter().map(|e| e.mask.count_ones() as usize).sum()
 }
 
+/// Select the same vertex budget and cull output for both mesh backends.
+pub(super) fn output_limits(ex: &ShaderExtract, vertices: u16) -> Result<(usize, bool), String> {
+    let elements = ex.output_sig.len() + ex.primitive_sig.len() + 1;
+    let cull = elements * 16 * usize::from(vertices.max(128)) <= 32768;
+    // Groups with more vertices than this are dropped by the size guard below.
+    let primitive_components = components(&ex.primitive_sig) + usize::from(cull);
+    let max_vertices = mesh_vertex_budget(components(&ex.output_sig), primitive_components, usize::from(vertices));
+    if max_vertices == 0 {
+        return Err("mesh vertex outputs exceed the 32 KiB output limit".into());
+    }
+    Ok((max_vertices, cull))
+}
+
+pub(super) fn clip_mask(ex: &ShaderExtract) -> Result<Option<u8>, String> {
+    let mut clip = ex.output_sig.iter().filter(|e| e.sysval == 2);
+    match (clip.next(), clip.next()) {
+        (None, None) => Ok(None),
+        (Some(e), None)
+            if e.name.eq_ignore_ascii_case("SV_ClipDistance")
+                && e.index == 0
+                && e.comp_type == 3
+                && (1..=15).contains(&e.mask) =>
+        {
+            Ok(Some(e.mask))
+        }
+        _ => Err("unsupported mesh clip-distance signature".into()),
+    }
+}
+
 pub(super) fn translate(
     ex: &ShaderExtract,
     interpolation: Option<&InputInterp>,
@@ -55,19 +84,7 @@ pub(super) fn translate(
     {
         return Err("mesh stage requires a full position and no incoming vertex signature".into());
     }
-    let mut clip = ex.output_sig.iter().filter(|e| e.sysval == 2);
-    let clip_mask = match (clip.next(), clip.next()) {
-        (None, None) => None,
-        (Some(e), None)
-            if e.name.eq_ignore_ascii_case("SV_ClipDistance")
-                && e.index == 0
-                && e.comp_type == 3
-                && (1..=15).contains(&e.mask) =>
-        {
-            Some(e.mask)
-        }
-        _ => return Err("unsupported mesh clip-distance signature".into()),
-    };
+    let clip_mask = clip_mask(ex)?;
     let mut body = disassemble(&ex.isa);
     let exports = mesh_exports::recognize(&body, info.vertices, clip_mask)?;
     let has_primitive_attributes = ex.primitive_sig.iter().any(|element| element.sysval == 0);
@@ -127,6 +144,7 @@ pub(super) fn translate(
     if lds {
         mesh_lds::validate(&body)?;
     }
+    super::mesh_launch::full_exec_comparisons(&mut body);
     let mut em = Emitter::new(ex, body);
     em.reflected_lds_words = lds.then_some(info.shared_bytes / 4);
     em.compute_swizzle = swizzles;
@@ -222,15 +240,8 @@ pub(super) fn translate(
     write_exports(&mut em, "vertex", &ex.output_sig, &exports.vertex_exports, &vertex_regs, 32)?;
     // A dropped primitive is also degenerate, so its cull flag can go where the outputs
     // would exceed the 32 KiB a mesh shader may write.
-    let elements = ex.output_sig.len() + ex.primitive_sig.len() + 1;
-    let cull = elements * 16 * usize::from(info.vertices.max(128)) <= 32768;
+    let (max_vertices, cull) = output_limits(ex, info.vertices)?;
     let primitives = cull || !ex.primitive_sig.is_empty();
-    // Groups with more vertices than this are dropped by the size guard below.
-    let primitive_components = components(&ex.primitive_sig) + usize::from(cull);
-    let max_vertices = mesh_vertex_budget(components(&ex.output_sig), primitive_components, usize::from(info.vertices));
-    if max_vertices == 0 {
-        return Err("mesh vertex outputs exceed the 32 KiB output limit".into());
-    }
     let mut h = em.resource_decls()?;
     if wave_control {
         let lds = super::groupshared_bytes(&h)

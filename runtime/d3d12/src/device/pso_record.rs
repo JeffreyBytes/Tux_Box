@@ -128,6 +128,8 @@ pub(super) struct Graphics<'a> {
     pub guest: [Option<&'a [u8]>; 8],
     /// Whether the pipeline's root is what a stage was translated against.
     pub rooted: [bool; 2],
+    /// The driver accepted the mesh shader after linking it to this pixel consumer.
+    pub linked_mesh: bool,
 }
 
 /// Whether a stage still holds console code: its translation failed and the
@@ -155,8 +157,7 @@ pub(super) fn capture(
     if base == 0 || size == 0 {
         return;
     }
-    // SAFETY: the caller keeps the stream alive until CreatePipelineState
-    // returns, and capture runs before that call.
+    // SAFETY: the caller keeps the stream and the referenced stage bytes alive throughout capture.
     let stream = unsafe { std::slice::from_raw_parts(base as *const u8, size) };
     let mut stages = Vec::new();
     for (index, field) in fields.iter().enumerate() {
@@ -194,7 +195,12 @@ pub(super) fn capture(
         .iter()
         .map(|(index, offset, bytes)| (*index, *offset, graphics.guest[*index].unwrap_or(*bytes)))
         .collect();
-    let Some(name) = fingerprint(stream, &identified, &addresses) else { return };
+    let mesh_root = stages.iter().any(|(stage, _, _)| *stage == 7).then_some(graphics.root).flatten();
+    let Some(name) =
+        fingerprint(stream, &identified, &addresses, mesh_root.map(|(root, _)| (root, graphics.linked_mesh)))
+    else {
+        return;
+    };
     let folder = directory.join(&name);
     // A record written before `root_used` keeps the title's root even where a
     // reflected root replaced it, and cannot be replayed (dxil-spirv "Failed to
@@ -218,6 +224,9 @@ pub(super) fn capture(
         let title = stages.iter().all(|(index, _, _)| graphics.guest[*index].is_some());
         if title {
             recipe.push_str("title 1\n");
+        }
+        if graphics.linked_mesh {
+            recipe.push_str("linked MS PS\n");
         }
         for (index, offset, bytes) in &stages {
             let file = format!("{}.bin", STAGES[*index].to_lowercase());
@@ -269,7 +278,12 @@ pub(super) fn capture(
 
 /// A name that is the same for the same pipeline and differs otherwise.
 /// `addresses` are the pointer fields, which a replay replaces.
-fn fingerprint(stream: &[u8], stages: &[(usize, usize, &[u8])], addresses: &[usize]) -> Option<String> {
+fn fingerprint(
+    stream: &[u8],
+    stages: &[(usize, usize, &[u8])],
+    addresses: &[usize],
+    mesh_root: Option<(&[u8], bool)>,
+) -> Option<String> {
     // `addresses` are the pointer-sized fields a replay replaces, and they come
     // from the same walk that records them: each is the offset of a
     // `D3D12_SHADER_BYTECODE`, a root handle or a rebuilt descriptor. Zeroing
@@ -286,6 +300,11 @@ fn fingerprint(stream: &[u8], stages: &[(usize, usize, &[u8])], addresses: &[usi
         joined.extend_from_slice(&u32::try_from(*index).ok()?.to_le_bytes());
         joined.extend_from_slice(bytes);
     }
+    if let Some((root, linked)) = mesh_root {
+        joined.push(u8::from(linked));
+        joined.extend_from_slice(&u32::try_from(root.len()).ok()?.to_le_bytes());
+        joined.extend_from_slice(root);
+    }
     let digest = super::shader_cache::source_digest(&joined)?;
     Some(digest[..16].to_owned())
 }
@@ -293,8 +312,7 @@ fn fingerprint(stream: &[u8], stages: &[(usize, usize, &[u8])], addresses: &[usi
 /// The input layout, in the form a replay rebuilds: a count, then each
 /// element's semantic name followed by the fields that hold no address.
 fn encode_layout(descriptor: *const D3D12_INPUT_LAYOUT_DESC) -> Vec<u8> {
-    // SAFETY: the caller keeps the layout and its names alive until
-    // CreatePipelineState returns, and capture runs before that call.
+    // SAFETY: the caller keeps the layout and its names alive throughout capture.
     let layout = unsafe { &*descriptor };
     let elements: &[windows::Win32::Graphics::Direct3D12::D3D12_INPUT_ELEMENT_DESC] =
         if layout.pInputElementDescs.is_null() || layout.NumElements == 0 {
@@ -326,8 +344,7 @@ fn encode_layout(descriptor: *const D3D12_INPUT_LAYOUT_DESC) -> Vec<u8> {
 /// The stream-output declaration, in the same form: the entries with their
 /// names, then the buffer strides. The recorded desc keeps the rest.
 fn encode_stream_output(descriptor: *const D3D12_STREAM_OUTPUT_DESC) -> Vec<u8> {
-    // SAFETY: the caller keeps the declaration alive until CreatePipelineState
-    // returns, and capture runs before that call.
+    // SAFETY: the caller keeps the declaration alive throughout capture.
     let output = unsafe { &*descriptor };
     let entries = if output.pSODeclaration.is_null() || output.NumEntries == 0 {
         &[][..]

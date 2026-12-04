@@ -374,21 +374,32 @@ fn run() -> Result<(), Error> {
         let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         tuxbox_xshader::hlsl::set_stride_hints(parse_stride_hints(&text)?);
     }
-    let Some(output) = output else {
-        let path = dxil_output.as_ref().ok_or("missing DXIL output")?;
+    let direct = |shader: &ShaderExtract| {
         if consumer.is_some() || stencil_target.is_some() {
-            return Err(Error::Unsupported(
-                "direct: raster linking and stencil exports require a graphics stage".into(),
-            ));
+            return Err("direct: linked raster signatures and stencil redirection are unsupported".into());
         }
-        let dxil = tuxbox_xshader::rdna2::with_source_isa(source_isa, || {
-            let run = || tuxbox_xshader::translate_compute_dxil(&shader, wave32_host);
+        tuxbox_xshader::rdna2::with_source_isa(source_isa, || {
+            let run = || tuxbox_xshader::translate_dxil(shader, wave32_host);
             if f64_host { tuxbox_xshader::hlsl::with_host_f64(run) } else { run() }
         })
-        .map_err(Error::Unsupported)?;
+    };
+    let Some(output) = output else {
+        let path = dxil_output.as_ref().ok_or("missing DXIL output")?;
+        let dxil = direct(&shader).map_err(Error::Unsupported)?;
         if let Some(profile) = profile_output {
             let (major, minor) = dxil.model;
-            fs::write(&profile, format!("cs_{major}_{minor}")).map_err(|e| format!("{}: {e}", profile.display()))?;
+            let stage = match shader.stage {
+                Stage::Vertex => "vs",
+                Stage::Pixel => "ps",
+                Stage::Compute => "cs",
+                Stage::Geometry => "gs",
+                Stage::Mesh => "ms",
+                Stage::Hull | Stage::Domain | Stage::Amplification | Stage::Unknown(_) => {
+                    return Err(Error::Unsupported(format!("direct: unsupported profile for {:?}", shader.stage)));
+                }
+            };
+            fs::write(&profile, format!("{stage}_{major}_{minor}"))
+                .map_err(|e| format!("{}: {e}", profile.display()))?;
         }
         if let Some(report) = stride_report {
             let strides = tuxbox_xshader::hlsl::take_stride_report();
@@ -412,7 +423,12 @@ fn run() -> Result<(), Error> {
     let (mut hlsl, mut model) = translate_shader()?;
     // DXIL written directly, where the program's every part is ported.
     if let Some(path) = &dxil_output {
-        match tuxbox_xshader::hlsl::take_direct() {
+        let result = if matches!(shader.stage, Stage::Vertex | Stage::Pixel | Stage::Geometry | Stage::Mesh) {
+            Some(direct(&shader).map(|program| program.bytes))
+        } else {
+            tuxbox_xshader::hlsl::take_direct()
+        };
+        match result {
             Some(Ok(dxil)) => fs::write(path, dxil).map_err(|e| format!("{}: {e}", path.display()))?,
             Some(Err(reason)) => eprintln!("{reason}"),
             None => eprintln!("direct: not attempted on this path"),

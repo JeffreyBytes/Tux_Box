@@ -39,6 +39,19 @@ impl<'a> Emitter<'a> {
         let ps_attrs = params::inputs(ex, &insns);
         let uses_lds64 = insns.iter().any(|i| emitter::lds64::is_lds64_atomic(&i.mnemonic));
         let emit_isa_comments = insns.len() <= 1500 || std::env::var_os("TB_ISA_COMMENTS").is_some();
+        // Mesh pipeline requests carry the native root, including private
+        // parameters reserved for its pixel shader.
+        let paging_visible = |visibility| match ex.stage {
+            Stage::Mesh => matches!(visibility, 0 | 7),
+            Stage::Amplification => matches!(visibility, 0 | 6),
+            Stage::Pixel
+            | Stage::Vertex
+            | Stage::Geometry
+            | Stage::Hull
+            | Stage::Domain
+            | Stage::Compute
+            | Stage::Unknown(_) => true,
+        };
         Emitter {
             lds_tile: lds_tile::LdsTile::recognize(ex, &insns),
             packed: None,
@@ -92,22 +105,23 @@ impl<'a> Emitter<'a> {
             pixel_heap: pixel_heap_base(ex, 5).is_some() || pixel_heap_base(ex, 6).is_some(),
             table_samplers: BTreeSet::new(),
             heap_load_ty: HashMap::new(),
+            pixel_float_texel_loads: BTreeSet::new(),
             heap_store_ty: HashMap::new(),
             heap_sampler_slots: BTreeSet::new(),
             heap_map: ex.root_sig.as_ref().is_some_and(|root| {
-                root.params.iter().any(|p| {
+                root.params.iter().filter(|p| paging_visible(p.visibility)).any(|p| {
                     matches!(p.kind, crate::meta::RootParamKind::Descriptor { kind: 3, register: 0, space: 32766 })
                 })
             }),
             heap_strides: assume_heap_strides()
                 || ex.root_sig.as_ref().is_some_and(|root| {
-                    root.params.iter().any(|p| {
+                    root.params.iter().filter(|p| paging_visible(p.visibility)).any(|p| {
                         matches!(p.kind, crate::meta::RootParamKind::Descriptor { kind: 3, register: 1, space: 32766 })
                     })
                 }),
             heap_strides_used: false,
             heap_writes: ex.root_sig.as_ref().is_some_and(|root| {
-                root.params.iter().any(|p| {
+                root.params.iter().filter(|p| paging_visible(p.visibility)).any(|p| {
                     matches!(
                         p.kind,
                         crate::meta::RootParamKind::Descriptor {
@@ -197,6 +211,7 @@ impl<'a> Emitter<'a> {
             portable_wave64: false,
             msel: HashMap::new(),
             bsel: HashMap::new(),
+            root_sampler_loads: HashMap::new(),
             dsel_loads: HashMap::new(),
             size_reads: BTreeSet::new(),
             count_reads: BTreeMap::new(),

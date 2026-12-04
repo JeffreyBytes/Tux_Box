@@ -96,7 +96,9 @@ fn renamed_constants(ex: &ShaderExtract, index: u32, start: u8, num32: u32, regi
 /// only when exactly one of each exists and all agree; the pipeline's root signature, which
 /// the program was compiled against, holds the constants at that register.
 pub(super) fn rootless_constants(ex: &ShaderExtract) -> Option<(u8, DirectSampler)> {
-    if ex.root_sig.is_some() || !matches!(ex.stage, Stage::Pixel | Stage::Vertex | Stage::Compute) {
+    if ex.root_sig.is_some()
+        || !(matches!(ex.stage, Stage::Pixel | Stage::Vertex | Stage::Compute) || super::merged_raster(ex))
+    {
         return None;
     }
     launch_constants(ex).map(|(_, start, key)| (start, key))
@@ -113,10 +115,14 @@ pub(super) fn rooted_constants(ex: &ShaderExtract) -> Option<(u8, DirectSampler)
         Stage::Vertex => 1,
         Stage::Pixel => 5,
         Stage::Compute => 0,
+        Stage::Geometry if super::merged_raster(ex) && root.flags & 0x10 == 0 => 4,
         Stage::Geometry | Stage::Hull | Stage::Domain | Stage::Mesh | Stage::Amplification | Stage::Unknown(_) => {
             return None;
         }
     };
+    if ex.stage == Stage::Vertex && super::merged_raster(ex) && root.flags & 2 != 0 {
+        return None;
+    }
     let (param, start, key) = launch_constants(ex)?;
     let param = root.params.get(param)?;
     let RootParamKind::Constants { register, space, num32 } = param.kind else {
@@ -143,7 +149,7 @@ fn launch_constants(ex: &ShaderExtract) -> Option<(usize, u8, DirectSampler)> {
     if bound.next().is_some() || binding.lower != binding.upper {
         return None;
     }
-    let start = (location & 0xff) as u8;
+    let start = ((location & 0xff) as u8).checked_add(if super::merged_raster(ex) { 8 } else { 0 })?;
     (u32::from(start) + count <= 104).then_some((
         (location >> 8) as usize,
         start,

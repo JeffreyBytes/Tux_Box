@@ -773,6 +773,9 @@ fn ff0_b64_checks_low_word_before_high_word() {
     );
 }
 
+#[path = "hlsl/direct_raster.rs"]
+mod direct_raster;
+
 #[path = "hlsl/masked_prologue.rs"]
 mod masked_prologue;
 

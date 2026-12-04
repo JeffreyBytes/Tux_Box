@@ -7,6 +7,13 @@ use super::arithmetic::Format;
 use crate::rdna2::Insn;
 use tuxbox_dxil::module::{BinOp, Predicate, Value};
 
+/// Bits 11..13 select the half in a narrow source. OP_SEL_HI selects its width.
+pub(super) fn half_source_high(ins: &Insn, index: usize) -> Option<bool> {
+    let (first, second) = (ins.raw[0], ins.raw[1]);
+    let narrow = ((second >> 27) & 3) | (((first >> 14) & 1) << 2);
+    (narrow & (1 << index) != 0).then_some(first & (1 << (11 + index)) != 0)
+}
+
 impl Lowering<'_, '_> {
     /// Whether the f32 `bits` are a NaN, as an `i1`.
     pub(super) fn is_nan_bits(&mut self, block: usize, bits: Value) -> Value {
@@ -331,22 +338,20 @@ impl Lowering<'_, '_> {
     pub(super) fn fma_mix(&mut self, ins: &Insn, block: usize) -> Result<usize, String> {
         let m = ins.mnemonic.as_str();
         let (w0, w1) = (ins.raw[0], ins.raw.get(1).copied().unwrap_or(0));
-        let opsel = (w0 >> 11) & 7;
-        let opsel_hi = ((w1 >> 27) & 3) | (((w0 >> 14) & 1) << 2);
         let (neg, abs) = ((w1 >> 29) & 7, (w0 >> 8) & 7);
         let mode = self.mode(block, 0xc0);
         let mut bits = [self.dx.i32(0); 3];
         for (i, source) in bits.iter_mut().enumerate() {
             let o = ins.src.get(i).ok_or("direct: fma_mix source missing")?;
-            let mut b = if (opsel_hi >> i) & 1 != 0 {
+            let mut b = if let Some(high) = half_source_high(ins, i) {
                 if let crate::rdna2::Opnd::ConstF32(value) = o {
-                    if (opsel >> i) & 1 != 0 {
+                    if high {
                         return Err("direct: high-half selection on inline float".into());
                     }
                     self.dx.i32(crate::hlsl::inline_half_value(*value).to_bits())
                 } else {
                     let x = self.read(block, o)?;
-                    let mut half = if (opsel >> i) & 1 != 0 {
+                    let mut half = if high {
                         let sixteen = self.dx.i32(16);
                         self.bin(block, BinOp::LShr, x, sixteen)
                     } else {

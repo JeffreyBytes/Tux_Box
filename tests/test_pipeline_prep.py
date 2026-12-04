@@ -291,6 +291,33 @@ class RecordedTranslations(unittest.TestCase):
             self.assertTrue((directory / "gfx" / "vs.bin").read_bytes() == b"DXBV",
                             "the record itself keeps the title's bytecode")
 
+    def test_linked_mesh_rebuild_uses_the_current_pixel_signature(self):
+        with TemporaryDirectory() as temp:
+            work = Path(temp)
+            record, target = work / "source", work / "staged"
+            record.mkdir()
+            target.mkdir()
+            (record / "recipe.txt").write_text("stage PS 88 ps.bin 4\nstage MS 40 ms.bin 4\nlinked MS PS\n")
+            (record / "root.bin").write_bytes(b"physical root")
+            (record / "ps.bin").write_bytes(b"guest pixel with mirrored root")
+            (record / "ms.bin").write_bytes(b"guest mesh with physical root")
+
+            def translate(command, **options):
+                stage = Path(command[1]).stem
+                self.assertNotIn("--root", command)
+                if stage == "ms":
+                    self.assertEqual(Path(command[command.index("--link-pixel") + 1]), record / "ps.bin")
+                    consumer = Path(command[command.index("--pixel-order") + 1])
+                    self.assertEqual(consumer.read_bytes(), b"rebuilt ps_6_0")
+                Path(command[command.index("--profile-out") + 1]).write_text(f"{stage}_6_0")
+                return SimpleNamespace(returncode=0)
+
+            with patch.object(prep.subprocess, "run", side_effect=translate), \
+                 patch("project_tuxbox.runtime_shaders.compile_dxil",
+                       side_effect=lambda dxc, dxv, profile, *args: f"rebuilt {profile}".encode()):
+                self.assertTrue(prep._rebuild_graphics(record, target, work, 0, "xshader", "dxc", "dxv"))
+            self.assertEqual((target / "ms.bin").read_bytes(), b"rebuilt ms_6_0")
+
     def test_a_graphics_record_that_cannot_be_rebuilt_replays_its_recording(self):
         with TemporaryDirectory() as temp:
             directory, work = Path(temp) / "records", Path(temp) / "work"

@@ -539,6 +539,10 @@ def _rebuild_graphics(record, target, work, index, xshader, dxc, dxv):
         command = [str(xshader), str(source)]
         if root.is_file() and name in rooted:
             command += ["--root", str(root)]
+        if name == "MS" and fields.get("linked") == ["MS PS"]:
+            # The recorder emits the pixel stage first. Link against the
+            # bytecode just built for that consumer and its own embedded root.
+            command += ["--link-pixel", str(record / "ps.bin"), "--pixel-order", str(target / "ps.bin")]
         done = subprocess.run([*command, "--hlsl-out", str(hlsl), "--profile-out", str(profile)],
                               capture_output=True, timeout=300)
         if done.returncode or not profile.is_file():

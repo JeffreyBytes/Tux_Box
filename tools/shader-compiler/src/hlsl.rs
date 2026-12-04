@@ -449,6 +449,8 @@ struct Emitter<'a> {
     /// Vertex programs: how the values of each typed heap load are used, as
     /// [float or unknown, uint, sint].
     heap_load_ty: HashMap<usize, [bool; 3]>,
+    /// Pixel heap loads whose first typed consumers all require floating-point data.
+    pixel_float_texel_loads: BTreeSet<usize>,
     /// Direct-heap `image_store` / `image_store_mip` element class: 0 float, 1 uint, 2 sint.
     heap_store_ty: HashMap<usize, u8>,
     /// The root carries TuxBox's guest-to-host heap index map (root SRV t0, space32766).
@@ -529,6 +531,7 @@ struct Emitter<'a> {
     bsel: HashMap<usize, (u16, Vec<(u32, Res)>)>,
     /// Descriptor loads `(base register, descriptor id)` and base-dword moves `(dst, src)`
     /// per instruction, for maintaining the run-time `tb_dsel<reg>` selectors.
+    root_sampler_loads: HashMap<usize, (u8, sampler_heap::DirectSampler)>,
     dsel_loads: HashMap<usize, (u16, u32)>,
     /// Descriptors whose size fields the program reads (`descriptor_size`).
     size_reads: BTreeSet<u32>,

@@ -12,8 +12,9 @@ impl<'a> Emitter<'a> {
         // pointer and its user SGPR (location = parameter << 8 | SGPR). Where a record
         // names this SGPR it decides: a `s_swappc_b64 s4, s4` vertex program, for one,
         // can still receive its tables in s8/s9 (4b929a1c).
+        let user = if merged_raster(self.ex) { sgpr.checked_sub(8)? } else { sgpr };
         let named = tuxbox_dxbc::compute_table::user_data_records(&self.ex.fssm)
-            .and_then(|mut rows| rows.find(|&[class, .., location]| class == 3 && location & 0xff == u32::from(sgpr)))
+            .and_then(|mut rows| rows.find(|&[class, .., location]| class == 3 && location & 0xff == u32::from(user)))
             .map(|[.., location]| (location >> 8) as usize);
         if let Some(parameter) = named {
             return match &self.ex.root_sig.as_ref()?.params.get(parameter)?.kind {
@@ -150,6 +151,9 @@ impl<'a> Emitter<'a> {
                 .ok_or_else(|| format!("unverified mesh descriptor at s{sgpr} + {offset:#x}"))?;
             return Ok((Some(binding.kind), binding.register, binding.space));
         }
+        if merged_raster(self.ex) && self.ex.root_sig.is_some() {
+            return self.merged_table_binding(sgpr, offset, stride);
+        }
         let index = offset / stride;
         let Some(ranges) = self.root_table(sgpr) else {
             if let Some(found) = self.rootless_fssm_descriptor(sgpr, offset, stride) {
@@ -216,6 +220,43 @@ impl<'a> Emitter<'a> {
         Err(format!("unmapped descriptor at s{sgpr} + {offset:#x}"))
     }
 
+    /// A merged stage records table-relative addresses in user data. An attached
+    /// root can rename the binding, but the addressed element must be visible
+    /// to this stage and have the descriptor class the program actually loads.
+    fn merged_table_binding(&self, sgpr: u8, offset: u32, stride: u32) -> Result<(Option<u32>, u32, u32), String> {
+        let why = || format!("unmapped merged stage descriptor at s{sgpr} + {offset:#x}");
+        let (kind, _, _) = self.fssm_descriptor(sgpr, offset, stride).ok_or_else(why)?;
+        let root = self.ex.root_sig.as_ref().ok_or_else(why)?;
+        let user = sgpr.checked_sub(8).ok_or_else(why)?;
+        let mut rows = tuxbox_dxbc::compute_table::user_data_records(&self.ex.fssm).ok_or_else(why)?.filter(
+            |&[class, pos, _, _, loc]| {
+                class == 3 && pos.checked_mul(4) == Some(offset) && loc & 0xff == u32::from(user)
+            },
+        );
+        let [.., location] = rows.next().ok_or_else(why)?;
+        let param = root.params.get((location >> 8) as usize).ok_or_else(why)?;
+        let (deny, own) = if self.ex.stage == Stage::Vertex { (2, 1) } else { (0x10, 4) };
+        if rows.next().is_some() || root.flags & deny != 0 || (param.visibility != 0 && param.visibility != own) {
+            return Err(why());
+        }
+        let crate::meta::RootParamKind::Table(ranges) = &param.kind else { return Err(why()) };
+        let index = u64::from(offset / stride);
+        let mut end = 0u64;
+        let mut binding = None;
+        for r in ranges {
+            let start = if r.offset_in_table == u32::MAX { end } else { u64::from(r.offset_in_table) };
+            end = start + u64::from(r.num);
+            if (start..end).contains(&index) {
+                if kind != Some(r.range_type) || binding.is_some() {
+                    return Err(why());
+                }
+                let register = u32::try_from(u64::from(r.base_register) + index - start).map_err(|_| why())?;
+                binding = Some((kind, register, r.space));
+            }
+        }
+        binding.ok_or_else(why)
+    }
+
     /// Root-less programs (most RAGE shaders) carry no RTS0, so no root table names their
     /// descriptors. FSSM used-resource rows still give each descriptor's table SGPR
     /// (location bits 8..16), dword offset and register; PSV gives its space. Accept a
@@ -242,14 +283,23 @@ impl<'a> Emitter<'a> {
         if stride != 32 || !offset.is_multiple_of(32) {
             return None;
         }
+        let merged = merged_raster(self.ex);
+        let sgpr = if merged { sgpr.checked_sub(8)? } else { sgpr };
         let mut rows = tuxbox_dxbc::compute_table::records(&self.ex.fssm)?.filter(|&[class, pos, _, _, loc]| {
             matches!(class, 0x300 | 0x302 | 0x303)
                 && (loc >> 8) & 0xff == u32::from(sgpr)
                 && pos.checked_mul(4) == Some(offset)
         });
-        let [class, _, register, _, _] = rows.next()?;
+        let [class, pos, register, _, loc] = rows.next()?;
         if rows.next().is_some() {
             return None;
+        }
+        if merged {
+            let mut users = tuxbox_dxbc::compute_table::user_data_records(&self.ex.fssm)?
+                .filter(|&[c, at, _, _, location]| c == 3 && at == pos && location == loc >> 8);
+            if users.next()? != [3, pos, 1, register, loc >> 8] || users.next().is_some() {
+                return None;
+            }
         }
         let (kind, types): (u32, &[u32]) = match class {
             0x300 => (0, &[3, 4, 5]),

@@ -4,7 +4,7 @@ use super::Lowering;
 use super::dx::{Kind, Resource};
 use crate::hlsl::Res;
 use crate::rdna2::Opnd;
-use tuxbox_dxil::module::{Attr, BinOp, Instruction, Value};
+use tuxbox_dxil::module::{Attr, BinOp, Instruction, Predicate, Value};
 
 /// Channels of a `_format_<xyzw>` or the dwords of a `_dword<xN>` access.
 fn channels(mnemonic: &str) -> Option<u8> {
@@ -188,9 +188,15 @@ impl Lowering<'_, '_> {
         let Opnd::Vgpr(data) = ins.dst[0] else { return Err("direct: buffer data is not a VGPR".into()) };
         data.checked_add(u8::try_from(n - 1).map_err(|_| "direct: too many dwords")?)
             .ok_or("direct: buffer data past v255")?;
+        let raster = matches!(em.ex.stage, crate::Stage::Pixel | crate::Stage::Vertex);
         let mut base = self.dx.i32(crate::rdna2::low_word(ins.aux.imm));
         if offen || idxen {
             let mut v = self.read(block, &ins.src[0])?;
+            if raster {
+                // Preserve an out-of-range address through the multiply and addition.
+                let end = self.dx.i32(if idxen { 4096 } else { 65536 });
+                v = self.pick(block, Predicate::Ult, v, end);
+            }
             if idxen {
                 let sixteen = self.dx.i32(16);
                 v = self.bin(block, BinOp::Mul, v, sixteen);
@@ -205,11 +211,29 @@ impl Lowering<'_, '_> {
         for k in 0..n {
             let k = self.dx.i32(k);
             let w = self.bin(block, BinOp::Add, t, k);
-            let row = self.bin(block, BinOp::LShr, w, two);
+            let valid = if raster {
+                let end = self.dx.i32(16384);
+                Some(self.compare(block, Predicate::Ult, w, end))
+            } else {
+                None
+            };
+            let address = if let Some(valid) = valid {
+                let zero = self.dx.i32(0);
+                self.select(block, valid, w, zero)
+            } else {
+                w
+            };
+            let row = self.bin(block, BinOp::LShr, address, two);
             let row = self.bin(block, BinOp::And, row, rows);
-            let component = self.bin(block, BinOp::And, w, three);
+            let component = self.bin(block, BinOp::And, address, three);
             let loaded = self.constant_row(block, handle, row);
-            words.push(self.row_word_at(block, loaded, component));
+            let word = self.row_word_at(block, loaded, component);
+            words.push(if let Some(valid) = valid {
+                let zero = self.dx.i32(0);
+                self.select(block, valid, word, zero)
+            } else {
+                word
+            });
         }
         for (k, word) in (0u8..).zip(words) {
             self.write_vector(block, &Opnd::Vgpr(data + k), word)?;
@@ -757,6 +781,29 @@ impl Lowering<'_, '_> {
         Ok(block)
     }
 
+    /// Encode x / (2^width - 1) in binary32. Scaling the exact integer
+    /// conversion by 2^-width keeps its significand. The remaining correction
+    /// is the significand divided by the odd denominator, rounded to nearest.
+    fn normalized_bits(&mut self, block: usize, x: Value, width: u32) -> Value {
+        let max = (1 << width) - 1;
+        let f = self.cast_to_float(block, x, true);
+        let bits = self.as_bits(block, f);
+        let mask = self.dx.i32(0x007f_ffff);
+        let fraction = self.bin(block, BinOp::And, bits, mask);
+        let leading = self.dx.i32(0x0080_0000);
+        let significand = self.bin(block, BinOp::Or, fraction, leading);
+        let half = self.dx.i32(max / 2);
+        let rounded = self.bin(block, BinOp::Add, significand, half);
+        let denominator = self.dx.i32(max);
+        let correction = self.bin(block, BinOp::UDiv, rounded, denominator);
+        let scale = self.dx.i32(width << 23);
+        let scaled = self.bin(block, BinOp::Sub, bits, scale);
+        let value = self.bin(block, BinOp::Add, scaled, correction);
+        let zero = self.dx.i32(0);
+        let empty = self.compare(block, Predicate::Eq, x, zero);
+        self.select(block, empty, zero, value)
+    }
+
     /// `tbuffer_load_format_*` (MTBUF loads): one or two packed words at a raw
     /// address, unpacked by the format the instruction names (`emit_mtbuf`).
     pub(super) fn typed_raw_load(&mut self, i: usize, block: usize) -> Result<usize, String> {
@@ -809,37 +856,25 @@ impl Lowering<'_, '_> {
                 let m = l.dx.i32(mask);
                 l.bin(block, BinOp::And, w, m)
             };
-            // `float(x) / c`, as DXC folds it: a multiply by the float reciprocal.
-            let unorm = |l: &mut Self, x: Value, c: f32| {
-                let f = l.cast_to_float(block, x, false);
-                #[allow(clippy::cast_possible_truncation)]
-                let r = l.fconst(((1.0f64 / f64::from(c)) as f32).to_bits());
-                let product = l.fast_mul(block, f, r);
-                l.as_bits(block, product)
-            };
             let value = match format {
                 24 if channel < 2 => {
                     let up = self.dx.i32(16 - channel * 16);
                     let sixteen = self.dx.i32(16);
                     let x = self.bin(block, BinOp::Shl, packed, up);
                     let x = self.bin(block, BinOp::AShr, x, sixteen);
-                    let f = self.cast_to_float(block, x, true);
-                    #[allow(clippy::cast_possible_truncation)]
-                    let r = self.fconst(((1.0f64 / 32767.0) as f32).to_bits());
-                    let scaled = self.fast_mul(block, f, r);
-                    let minus_one = self.fconst(0xbf80_0000);
-                    let clamped = self.float_max(block, minus_one, scaled);
-                    self.as_bits(block, clamped)
+                    let minimum = self.dx.i32((-32767i32).cast_unsigned());
+                    let clamped = self.pick(block, Predicate::Sgt, x, minimum);
+                    self.normalized_bits(block, clamped, 15)
                 }
                 24 => zero,
                 50 => {
                     let max = if channel == 3 { 3 } else { 1023 };
                     let x = field(self, packed, channel * 10, max);
-                    unorm(self, x, max as f32)
+                    self.normalized_bits(block, x, if channel == 3 { 2 } else { 10 })
                 }
                 56 => {
                     let x = field(self, packed, channel * 8, 255);
-                    unorm(self, x, 255.0)
+                    self.normalized_bits(block, x, 8)
                 }
                 60 => field(self, packed, channel * 8, 255),
                 20 | 22 if channel == 0 => packed,
@@ -872,7 +907,7 @@ impl Lowering<'_, '_> {
                 }
                 23 => {
                     let x = field(self, packed, channel * 16, 0xffff);
-                    unorm(self, x, 65535.0)
+                    self.normalized_bits(block, x, 16)
                 }
                 27 => field(self, packed, channel * 16, 0xffff),
                 _ => {

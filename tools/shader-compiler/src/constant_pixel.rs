@@ -100,6 +100,11 @@ enum PixelOutput {
     Export(Vec<[u32; 4]>),
 }
 
+/// Prove that the whole program has no side effects other than killing every sample.
+pub(crate) fn discards_all_samples(isa: &[u8]) -> bool {
+    matches!(exports(isa, &[]), Some(PixelOutput::Discard))
+}
+
 fn exports(isa: &[u8], widths: &[u8]) -> Option<PixelOutput> {
     if !isa.len().is_multiple_of(4) {
         return None;
