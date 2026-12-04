@@ -32,6 +32,20 @@ class TranslatedMeshControlTests(unittest.TestCase):
         self.assertIn("wide-128", CASES)
         self.assertIn("widest-128", CASES)
 
+    def test_direct_mesh_translates_a_vertex_count_guard(self):
+        compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
+        assembler = shutil.which("llvm-mc")
+        if not compiler or not assembler:
+            self.skipTest("requires xshader and llvm-mc")
+        with TemporaryDirectory() as work:
+            for half in (False, True):
+                with self.subTest(half=half):
+                    source, output = Path(work) / "mesh.dxbc", Path(work) / f"half-{half}.dxil"
+                    source.write_bytes(shader(assemble(assembler, program(67, half=half))))
+                    result = subprocess.run([compiler, source, "--dxil-out", output], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertTrue(output.exists())
+
     def test_direct_mesh_requires_each_clip_and_packed_parameter_channel(self):
         compiler = os.environ.get("TUXBOX_XSHADER") or shutil.which("xshader")
         assembler = shutil.which("llvm-mc")
@@ -86,7 +100,7 @@ class TranslatedMeshControlTests(unittest.TestCase):
         count, = struct.unpack_from("<I", valid, 28)
         root = next(at + 8 for at in struct.unpack_from(f"<{count}I", valid, 32) if valid[at:at+4] == b"RTS0")
         for label, offset, value in (("deny mesh", 20, 512), ("pixel visibility", 40, 5),
-                                     ("wrong space", 72, 4), ("short constants", 84, 1)):
+                                     ("wrong kind", 36, 2), ("short constants", 84, 1)):
             changed = bytearray(valid)
             struct.pack_into("<I", changed, root + offset, value)
             cases[label] = changed
@@ -179,7 +193,7 @@ class TranslatedMeshControlTests(unittest.TestCase):
         code = program(67, branch=True)
         cases = (
             ("one arm only", "s_mov_b32 s30, 2.0", "s_nop 0", "unbound raster operand Sgpr(30)"),
-            ("partial EXEC", "s_mov_b64 exec, s[40:41]", "s_mov_b32 s41, 0\ns_mov_b64 exec, s[40:41]", "full guest wave"),
+            ("partial EXEC", "s_mov_b64 exec, s[40:41]", "s_mov_b32 s41, 0\ns_mov_b64 exec, s[40:41]", "saved wave mask"),
             ("back edge", "s_cbranch_scc0 2", "s_cbranch_scc0 -2", "backward mesh branch"),
         )
         with TemporaryDirectory() as work:

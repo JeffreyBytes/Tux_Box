@@ -22,23 +22,20 @@ impl Lowering<'_, '_> {
             match read {
                 FieldRead::TextureSize { first, uav, slot, dim } => {
                     let (handle, _) = self.image_handle(slot, uav, dim)?;
-                    let zero = self.dx.i32(0);
-                    let size = self.dimensions(block, handle, zero);
-                    let [w, h] = [0, 1]
-                        .map(|k| self.body.push(block, Instruction::ExtractValue(size, vec![k]), Some(self.dx.t.i32)));
-                    // A null view reports no texels; the console's empty
-                    // descriptor reads as one texel each way.
-                    let [w, h] = [w, h].map(|v| self.less_one(block, v));
-                    let (two, three, fourteen, thirty) =
-                        (self.dx.i32(2), self.dx.i32(3), self.dx.i32(14), self.dx.i32(30));
-                    let low = self.bin(block, BinOp::And, w, three);
-                    let word1 = self.bin(block, BinOp::Shl, low, thirty);
-                    let high = self.bin(block, BinOp::LShr, w, two);
-                    let height = self.bin(block, BinOp::Shl, h, fourteen);
-                    let word2 = self.bin(block, BinOp::Or, high, height);
-                    self.scalar_word(block, first, 1, word1)?;
-                    self.scalar_word(block, first, 2, word2)?;
-                    self.scalar_word(block, first, 3, zero)?;
+                    self.write_texture_size(block, first, handle, dim)?;
+                }
+                FieldRead::HeapTextureSize { first, dim } => {
+                    use crate::hlsl::HeapView as V;
+                    let view = match dim {
+                        0 => V::Tex1D,
+                        1 => V::Tex2D,
+                        2 => V::Tex3D,
+                        3 => V::TexCube,
+                        4 => V::Tex1DArray,
+                        _ => V::Tex2DArray,
+                    };
+                    let (_, handle) = self.heap_image_handle(block, view, u16::from(first))?;
+                    self.write_texture_size(block, first, handle, dim)?;
                 }
                 FieldRead::BufferCount { first, uav, slot, kind } => {
                     let handle = match kind {
@@ -57,6 +54,31 @@ impl Lowering<'_, '_> {
             }
         }
         Ok(block)
+    }
+
+    /// Pack `GetDimensions` into console descriptor words 1 to 3.
+    fn write_texture_size(&mut self, block: usize, first: u8, handle: Value, dim: u32) -> Result<(), String> {
+        let zero = self.dx.i32(0);
+        let size = self.dimensions(block, handle, zero);
+        let width = self.body.push(block, Instruction::ExtractValue(size, vec![0]), Some(self.dx.t.i32));
+        // A 1D view has no Y; DXV rejects extracting that undef channel.
+        let height = if dim == 0 {
+            zero
+        } else {
+            self.body.push(block, Instruction::ExtractValue(size, vec![1]), Some(self.dx.t.i32))
+        };
+        // A null view reports no texels; the console's empty
+        // descriptor reads as one texel each way.
+        let [w, h] = [width, height].map(|v| self.less_one(block, v));
+        let (two, three, fourteen, thirty) = (self.dx.i32(2), self.dx.i32(3), self.dx.i32(14), self.dx.i32(30));
+        let low = self.bin(block, BinOp::And, w, three);
+        let word1 = self.bin(block, BinOp::Shl, low, thirty);
+        let high = self.bin(block, BinOp::LShr, w, two);
+        let height = self.bin(block, BinOp::Shl, h, fourteen);
+        let word2 = self.bin(block, BinOp::Or, high, height);
+        self.scalar_word(block, first, 1, word1)?;
+        self.scalar_word(block, first, 2, word2)?;
+        self.scalar_word(block, first, 3, zero)
     }
 
     /// `max(v, 1) - 1`.

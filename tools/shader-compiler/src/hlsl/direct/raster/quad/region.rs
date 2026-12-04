@@ -101,7 +101,7 @@ struct Edge {
 
 impl Edge {
     fn join(self, q: &mut QuadExec, defined: &mut Definitions) {
-        branch::merge_defs(defined, &self.before, &self.written);
+        branch::merge_defs(defined, &self.before, &self.written, false);
         q.forget_guard_writes(&self.written);
         defined.retain(|r, _| !self.written.contains(r));
     }
@@ -166,7 +166,7 @@ impl QuadExec {
                     }
                     // A value first defined in the narrower mask may be missing
                     // in the complementary lanes. Parent definitions stay valid.
-                    branch::merge_defs(defined, prior, &BTreeSet::new());
+                    branch::merge_defs(defined, prior, &BTreeSet::new(), false);
                     self.exec = if complement {
                         let one = l.dx.i32(1);
                         let excluded = l.bin(block, BinOp::Xor, self.exec.bit, one);
@@ -202,7 +202,7 @@ impl QuadExec {
         while let Some(edge) = edges.pop() {
             edge.join(self, defined);
         }
-        branch::merge_defs(defined, &before, &BTreeSet::new());
+        branch::merge_defs(defined, &before, &BTreeSet::new(), false);
         defined.remove(&Reg::Scc);
         self.exec = entry;
         l.body.write(Reg::ExecLo, block, entry.bit);

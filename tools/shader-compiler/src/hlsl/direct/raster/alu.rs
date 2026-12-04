@@ -9,14 +9,19 @@ pub(super) fn scalar_word_alu(ins: &Insn) -> bool {
                 | "s_movk_i32"
                 | "s_cselect_b32"
                 | "s_brev_b32"
+                | "s_bitset0_b32"
+                | "s_bitset1_b32"
                 | "s_lshl_b32"
                 | "s_lshr_b32"
+                | "s_ashr_i32"
                 | "s_bfe_i32"
                 | "s_bfe_u32"
                 | "s_addk_i32"
                 | "s_mulk_i32"
                 | "s_sub_i32"
                 | "s_ff1_i32_b32"
+                | "s_bcnt1_i32_b32"
+                | "s_bcnt1_i32_b64"
                 | "s_min_i32"
                 | "s_add_i32"
                 | "s_add_u32"
@@ -37,6 +42,10 @@ impl Lowering<'_, '_> {
         ins: &Insn,
         defined: &mut BTreeMap<Reg, Defined>,
     ) -> Result<bool, String> {
+        // MODE 0 selects the host's native round-to-nearest-even.
+        if ins.mnemonic == "s_setreg_imm32_b32" && ins.aux.imm == 0x881 && ins.raw.get(1) == Some(&0) {
+            return Ok(true);
+        }
         let scratch = match ins.raw[0] & 0xffff {
             0xf814 => Reg::Hw(1),
             0xf815 => Reg::Hw(2),
@@ -81,6 +90,8 @@ impl Lowering<'_, '_> {
                         | "v_bfi_b32"
                         | "v_bcnt_u32_b32"
                         | "v_mul_lo_u32"
+                        | "v_mul_u32_u24"
+                        | "v_mad_u32_u24"
                         | "v_med3_i32"
                         | "v_or3_b32"
                         | "v_xor3_b32"
@@ -90,8 +101,14 @@ impl Lowering<'_, '_> {
                         | "v_add3_u32"
                         | "v_max3_i32"
                         | "v_lshl_add_u32"
+                        | "v_add_lshl_u32"
+                        | "v_xad_u32"
                         | "v_xor_b32"
                         | "v_not_b32"
+                        | "v_bfrev_b32"
+                        | "v_ffbl_b32"
+                        | "v_ffbh_u32"
+                        | "v_ffbh_i32"
                         | "v_and_b32"
                         | "v_or_b32"
                         | "v_min_u32"
@@ -102,6 +119,12 @@ impl Lowering<'_, '_> {
                         | "v_add_nc_u32"
                         | "v_sub_nc_u32"
                         | "v_subrev_nc_u32"
+                        | "v_add_co_u32"
+                        | "v_sub_co_u32"
+                        | "v_subrev_co_u32"
+                        | "v_add_co_ci_u32"
+                        | "v_sub_co_ci_u32"
+                        | "v_subrev_co_ci_u32"
                 );
         // A full destination needs no old bits from the VGPR. The shared
         // SDWA lowering selects the source half before interpreting its bits.
@@ -120,12 +143,22 @@ impl Lowering<'_, '_> {
             "v_and_b32"
                 | "v_or_b32"
                 | "v_xor_b32"
+                | "v_add_nc_u32"
+                | "v_sub_nc_u32"
+                | "v_subrev_nc_u32"
                 | "v_cvt_f32_ubyte0"
                 | "v_cvt_f32_ubyte1"
                 | "v_cvt_f32_ubyte2"
                 | "v_cvt_f32_ubyte3"
         ) && ins.aux.sdwa.is_some_and(|sd| (sd >> 8) & 7 == 6 && sd & 0x3838_e000 == 0);
-        if !(float || compare || ordinary) || ins.aux.sdwa.is_some() && !(word_conversion || full_word_sdwa) {
+        // Pack a converted half into the low or high 16 bits. SDWA applies the
+        // source select and destination insert; the conversion itself is the
+        // ordinary `v_cvt_f16_f32` path.
+        let half_pack = m == "v_cvt_f16_f32"
+            && ins.aux.sdwa.is_some_and(|sd| matches!((sd >> 8) & 7, 4 | 5 | 6) && (sd >> 16) & 7 == 6);
+        if !(float || compare || ordinary)
+            || ins.aux.sdwa.is_some() && !(word_conversion || full_word_sdwa || half_pack)
+        {
             return Err(format!("direct: raster instruction {m} at {:#x}", ins.offset));
         }
         // Accumulators and writes to part of a VGPR also consume the previous destination.
@@ -141,7 +174,14 @@ impl Lowering<'_, '_> {
                 | "v_fma_mixlo_f16"
                 | "v_fma_mixhi_f16"
         ) {
-            self.check_raster_operand(&ins.dst[0], initialized)?;
+            // A mesh half conversion may write a VGPR that has no launch value.
+            // The IR reads zero for those bits; a later full write replaces them.
+            let mesh_fresh_half = m == "v_cvt_f16_f32"
+                && self.em.ex.stage == crate::Stage::Mesh
+                && !initialized.contains_key(&self.reg(&ins.dst[0])?);
+            if !mesh_fresh_half {
+                self.check_raster_operand(&ins.dst[0], initialized)?;
+            }
         }
         // VOP3 encodes three source fields even for promoted unary and binary ops.
         let count = if compare

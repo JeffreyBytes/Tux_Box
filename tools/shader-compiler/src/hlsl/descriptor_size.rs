@@ -48,6 +48,9 @@ pub(super) enum SizePart {
 /// Dataflow key of the size fact of an SGPR, beside the descriptor facts.
 pub(super) const KEY: u16 = 3000;
 
+/// Size facts of a heap descriptor: high byte 0xFF, low byte the load's first SGPR.
+const HEAP_SIZE: u32 = 0xFF00_0000;
+
 fn constant(insns: &[Insn], at: usize, operand: Option<&Opnd>) -> Option<u32> {
     match operand {
         Some(Opnd::ConstInt(value)) => Some(crate::rdna2::low_word(*value)),
@@ -86,6 +89,9 @@ impl<'a> Emitter<'a> {
         let word = |sym: &HashMap<u16, Sym>, operand: Option<&Opnd>| match operand {
             Some(Opnd::Sgpr(register)) => match sym.get(&u16::from(*register)) {
                 Some(Sym::Desc { table, off, k }) => Some(((u32::from(*table) << 24) | off, *k)),
+                Some(Sym::HeapWord(k, _)) => {
+                    register.checked_sub(*k).map(|base| (HEAP_SIZE | u32::from(base), u32::from(*k)))
+                }
                 _ => None,
             },
             _ => None,
@@ -152,11 +158,24 @@ impl<'a> Emitter<'a> {
                 if unused_field(ins, index, register) {
                     continue;
                 }
-                if part(sym, Some(source)).is_some() {
-                    return Err(format!(
-                        "texture size field from a descriptor used outside its size computation at {:#x}",
-                        ins.offset
-                    ));
+                if let Some(part) = part(sym, Some(source)) {
+                    let heap = match part {
+                        SizePart::Lost => false,
+                        SizePart::WidthLow(id)
+                        | SizePart::WidthHigh(id)
+                        | SizePart::WidthAndMore(id)
+                        | SizePart::WidthLessOne(id)
+                        | SizePart::Width(id)
+                        | SizePart::HeightLessOne(id)
+                        | SizePart::Height(id)
+                        | SizePart::Level(id) => id & 0xff00_0000 == HEAP_SIZE,
+                    };
+                    if !heap {
+                        return Err(format!(
+                            "texture size field from a descriptor used outside its size computation at {:#x}",
+                            ins.offset
+                        ));
+                    }
                 }
             }
         }
@@ -208,12 +227,43 @@ impl<'a> Emitter<'a> {
         // Resolving a table binding can allocate an alias for a register space.
         // Visit loads in instruction order so both writers get stable aliases.
         for idx in 0..self.insns.len() {
-            let Some(&(first, id)) = self.dsel_loads.get(&idx) else { continue };
-            if self.size_reads.contains(&id) || self.count_reads.contains_key(&id) {
+            if let Some(&(first, id)) = self.dsel_loads.get(&idx)
+                && (self.size_reads.contains(&id) || self.count_reads.contains_key(&id))
+            {
                 let reads = self.resolve_field_reads(idx, first, id);
                 self.field_reads.insert(idx, reads);
             }
+            if let Some([Res::HeapLoad(_)]) = self.res.get(&idx).map(Vec::as_slice)
+                && let Some(Opnd::Sgpr(dst)) = self.insns[idx].dst.first()
+            {
+                let id = HEAP_SIZE | u32::from(*dst);
+                // Texture size fills an eight-word image descriptor. A four-word
+                // heap buffer can reuse the same destination; it is not that fill.
+                if self.size_reads.contains(&id) && self.insns[idx].op == 3 {
+                    let reads = self.resolve_heap_size(idx, *dst);
+                    self.field_reads.insert(idx, reads);
+                }
+            }
         }
+    }
+
+    fn resolve_heap_size(&self, idx: usize, first: u8) -> Result<FieldReads, String> {
+        if self.insns[idx].op != 3 {
+            return Err("texture size read from a heap descriptor that is not eight words".into());
+        }
+        let mut dim = None;
+        for view in self.res.values() {
+            let Some(Res::HeapTexture(src, d)) = view.first() else { continue };
+            if *src != u16::from(first) {
+                continue;
+            }
+            if dim.is_some_and(|old| old != *d) {
+                return Err("texture size read from a heap descriptor used with two dimensions".into());
+            }
+            dim = Some(*d);
+        }
+        let dim = dim.filter(|d| matches!(d, 0..=5)).ok_or("texture size read from a heap descriptor no image uses")?;
+        Ok([Some(FieldRead::HeapTextureSize { first, dim }), None])
     }
 
     fn resolve_field_reads(&mut self, idx: usize, first: u16, id: u32) -> Result<FieldReads, String> {
@@ -264,6 +314,7 @@ impl<'a> Emitter<'a> {
         for read in reads?.into_iter().flatten() {
             match read {
                 FieldRead::TextureSize { first, uav, slot, dim } => self.emit_texture_size(first, uav, slot, dim)?,
+                FieldRead::HeapTextureSize { first, dim } => self.emit_heap_texture_size(first, dim)?,
                 FieldRead::BufferCount { first, uav, slot, kind } => self.emit_buffer_count(first, uav, slot, kind)?,
             }
         }
@@ -291,6 +342,35 @@ impl<'a> Emitter<'a> {
         // A null view reports no texels. The console's empty descriptor holds zero
         // in these fields, which reads as one texel each way.
         let [width, height] = ["w", "h"].map(|name| format!("(max({name}{t}, 1u) - 1u)"));
+        self.ws(&Opnd::Sgpr(first + 1), &format!("({width} & 3u) << 30"))?;
+        self.ws(&Opnd::Sgpr(first + 2), &format!("({width} >> 2) | ({height} << 14)"))?;
+        self.ws(&Opnd::Sgpr(first + 3), "0u")
+    }
+
+    fn emit_heap_texture_size(&mut self, first: u8, dim: u32) -> Result<(), String> {
+        let ty = match dim {
+            0 => "Texture1D<float4>",
+            1 => "Texture2D<float4>",
+            2 => "Texture3D<float4>",
+            3 => "TextureCube<float4>",
+            4 => "Texture1DArray<float4>",
+            _ => "Texture2DArray<float4>",
+        };
+        let outputs = match dim {
+            2 | 5 => "w, h, e, n",
+            0 => "w, n",
+            _ => "w, h, n",
+        };
+        let t = self.tmp;
+        self.tmp += 1;
+        let names: Vec<String> = outputs.split(", ").map(|name| format!("{name}{t}")).collect();
+        self.line(&format!(
+            "{ty} tb_hsz{t} = ResourceDescriptorHeap[NonUniformResourceIndex(s{first})]; uint {}; tb_hsz{t}.GetDimensions({});",
+            names.join(", "),
+            names.join(", ")
+        ));
+        let [width, height] = ["w", "h"]
+            .map(|name| if dim == 0 && name == "h" { "0u".into() } else { format!("(max({name}{t}, 1u) - 1u)") });
         self.ws(&Opnd::Sgpr(first + 1), &format!("({width} & 3u) << 30"))?;
         self.ws(&Opnd::Sgpr(first + 2), &format!("({width} >> 2) | ({height} << 14)"))?;
         self.ws(&Opnd::Sgpr(first + 3), "0u")

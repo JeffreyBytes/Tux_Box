@@ -7,6 +7,8 @@ mod half_interp;
 mod kill;
 mod mesh;
 pub(in crate::hlsl) use mesh::lower_mesh;
+mod mesh_loop;
+mod mesh_mask;
 mod mesh_views;
 mod quad;
 mod resource_region;
@@ -268,8 +270,15 @@ pub(in crate::hlsl) fn lower_raster(em: &Emitter) -> Result<Vec<u8>, String> {
         vertex::entry(&mut initialized)?;
     }
     let quad = quad::QuadExec::new(&mut l, &initialized);
-    let mut state =
-        branch::State { defined: initialized, quad, bary_overwritten: false, discard: None, packs: HashMap::new() };
+    let mut state = branch::State {
+        defined: initialized,
+        quad,
+        bary_overwritten: false,
+        discard: None,
+        packs: HashMap::new(),
+        mesh_count: None,
+        mesh_in_region: false,
+    };
     let latches = if state.quad.is_some() { quad::loops::latches(&em.insns) } else { BTreeMap::new() };
     let mut active_loop = None;
     let mut predicated: Option<quad::Predicated> = None;
@@ -1069,8 +1078,24 @@ impl Lowering<'_, '_> {
             || matches!(op, Opnd::Vgpr(_) | Opnd::Sgpr(_))
                 && matches!(
                     initialized.get(&self.reg(op)?),
-                    Some(Defined::Word | Defined::WaveUniform | Defined::BufferCount)
+                    Some(
+                        Defined::Word
+                            | Defined::WaveUniform
+                            | Defined::BufferCount
+                            | Defined::HeapDescriptor(1 | 2 | 3)
+                            | Defined::Descriptor(1 | 2 | 3)
+                            | Defined::VertexPredicate { .. }
+                            | Defined::VertexExec(_),
+                    )
                 )
+        {
+            return Ok(());
+        }
+        if matches!(op, Opnd::VccLo)
+            && matches!(
+                initialized.get(&Reg::VccLo),
+                Some(Defined::Word | Defined::VertexPredicate { .. } | Defined::VertexExec(_))
+            )
         {
             return Ok(());
         }

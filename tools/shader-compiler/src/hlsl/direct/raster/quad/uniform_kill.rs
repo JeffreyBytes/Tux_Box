@@ -114,7 +114,7 @@ impl QuadExec {
             let dst = l.raster_alu(block, op, defined)?;
             defined.insert(dst, Defined::Word);
         }
-        branch::merge_defs(defined, &entry, &BTreeSet::new());
+        branch::merge_defs(defined, &entry, &BTreeSet::new(), false);
         if let Some(n) = temp {
             self.saved.insert(n, (words, active));
         }

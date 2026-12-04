@@ -257,7 +257,7 @@ impl QuadExec {
         }
         self.broadcasts.retain(|reg, value| skipped.broadcasts.get(reg) == Some(value));
         self.broadcasts.extend(broadcasts);
-        branch::merge_defs(&mut self.all_lanes, &skipped.all_lanes, written);
+        branch::merge_defs(&mut self.all_lanes, &skipped.all_lanes, written, false);
         Ok(())
     }
 
@@ -467,7 +467,7 @@ impl QuadExec {
         let selected = self.exec.bit;
         self.exec = entry;
         l.body.write(Reg::ExecLo, block, entry.bit);
-        branch::merge_defs(defined, &prior, &BTreeSet::new());
+        branch::merge_defs(defined, &prior, &BTreeSet::new(), false);
         self.forget_guard_writes(&scratch);
         defined.retain(|r, _| !scratch.contains(r));
         Ok(Some((end, selected)))
@@ -524,7 +524,7 @@ impl QuadExec {
                 self.broadcasts.insert(reg, (version, lanes, scalar));
             }
         }
-        branch::merge_defs(defined, &region.defined, &BTreeSet::new());
+        branch::merge_defs(defined, &region.defined, &BTreeSet::new(), false);
     }
 
     /// Invalidate a saved pair if either of its words gets a new meaning.

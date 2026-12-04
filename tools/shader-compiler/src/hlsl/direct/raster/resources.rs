@@ -29,7 +29,12 @@ pub(super) fn entry(l: &mut Lowering, defined: &mut BTreeMap<Reg, Defined>) -> R
     let tables = em.dsel_loads.values().map(|&(_, id)| (id >> 24) as u8);
     let sampler_tables = em.root_sampler_loads.values().map(|(table, _)| *table);
     for table in tables.chain(em.sampler_heap_base).chain(sampler_tables) {
-        if defined.insert(Reg::S(table), Defined::Table(table)).is_some_and(|old| old != Defined::Table(table)) {
+        // A mesh user SGPR can appear as a raw root and as a table pointer.
+        // Descriptor fetches through it need the table tag.
+        if defined
+            .insert(Reg::S(table), Defined::Table(table))
+            .is_some_and(|old| !matches!(old, Defined::Table(_) | Defined::RawAddress(_, _)))
+        {
             return Err("direct: overlapping table and root constant registers".into());
         }
     }
@@ -149,17 +154,22 @@ pub(super) fn lower(
                 {
                     None
                 }
-                _ => return Err("direct: unresolved raster descriptor load".into()),
-            };
-            let count = match l.em.field_reads.get(&i) {
-                Some(Ok([None, Some(crate::hlsl::FieldRead::BufferCount { first, .. })]))
-                    if width == 4 && first == dst =>
-                {
-                    true
+                _ => {
+                    return Err(format!("direct: unresolved raster descriptor load at {:#x}", ins.offset));
                 }
-                None => false,
-                _ => return Err("direct: unsupported numeric raster descriptor field".into()),
             };
+            let fields = match l.em.field_reads.get(&i) {
+                Some(Ok(reads)) => Some(*reads),
+                None => None,
+                Some(Err(_)) => {
+                    return Err(format!("direct: unsupported numeric raster descriptor field at {:#x}", ins.offset));
+                }
+            };
+            let count = matches!(
+                fields,
+                Some([_, Some(crate::hlsl::FieldRead::BufferCount { first, .. })])
+                    if first == *dst && width == 4
+            );
             if l.em.pointer_base(i).is_some() {
                 return Err("direct: raster descriptor also read as an address".into());
             }
@@ -180,7 +190,7 @@ pub(super) fn lower(
             if let Some(src) = heap {
                 l.heap_load(i, block, src)?;
             }
-            if count {
+            if fields.is_some() {
                 l.field_reads(i, block)?;
             }
             if dynamic_sampler {
@@ -241,26 +251,41 @@ pub(super) fn lower(
         else {
             return Err("direct: raster texture load operands".into());
         };
-        let volume = l.em.ex.stage == crate::Stage::Mesh && ins.raw[1] >> 30 == 0;
-        let Some([view @ (Res::Tex(_, dim @ (1 | 2 | 5)) | Res::Uav(_, dim @ 1) | Res::HeapTexture(_, dim @ 1))]) =
-            l.em.res.get(&i).map(Vec::as_slice).filter(|view| volume || !matches!(view, [Res::Tex(_, 2)]))
-        else {
+        // Mesh 1D and 3D views use one or three integer coordinates. A16 packs
+        // two 16-bit axes into one VGPR and is not this path. D16 is a result
+        // format, not a coordinate packing, so it does not exclude the view.
+        let mesh = l.em.ex.stage == crate::Stage::Mesh && ins.raw[1] & (1 << 30) == 0;
+        let Some([view]) = l.em.res.get(&i).map(Vec::as_slice) else {
             return Err(format!(
                 "direct: unsupported raster texture binding for {} at {:#x}",
                 ins.mnemonic, ins.offset
             ));
         };
-        if matches!(view, Res::HeapTexture(..)) && l.em.ex.stage != crate::Stage::Pixel {
+        let dim = match view {
+            Res::Tex(_, d @ (1 | 5)) | Res::Uav(_, d @ 1) | Res::HeapTexture(_, d @ 1) => *d,
+            Res::Tex(_, d @ (0 | 2)) | Res::HeapTexture(_, d @ (0 | 2 | 5)) if mesh => *d,
+            _ => {
+                return Err(format!(
+                    "direct: unsupported raster texture binding for {} at {:#x}",
+                    ins.mnemonic, ins.offset
+                ));
+            }
+        };
+        if matches!(view, Res::HeapTexture(..)) && !matches!(l.em.ex.stage, crate::Stage::Pixel | crate::Stage::Mesh) {
             return Err("direct: raster heap texel loads require the pixel descriptor ABI".into());
         }
         if matches!(view, Res::Uav(..)) && (ins.mnemonic != "image_load" || l.em.ex.stage != crate::Stage::Pixel) {
             return Err("direct: raster typed UAV read requires a pixel image_load".into());
         }
         check_texture(l, *texture, view, defined)?;
-        if ins.aux.imm != i64::from(*dim) {
+        if ins.aux.imm != i64::from(dim) {
             return Err("direct: raster texture load dimension disagrees with the view".into());
         }
-        let coords = 2 + u8::from(matches!(*dim, 2 | 5)) + u8::from(ins.mnemonic == "image_load_mip");
+        let coords = match dim {
+            0 => 1,
+            2 | 5 => 3,
+            _ => 2,
+        } + u8::from(ins.mnemonic == "image_load_mip");
         read_image(l, block, ins, *dst, addresses, coords, defined)?;
         return Ok(true);
     }
@@ -426,7 +451,7 @@ fn check_heap_buffer(base: u8, descriptor: u16, defined: &BTreeMap<Reg, Defined>
         || !(0..4)
             .all(|k| base.checked_add(k).and_then(|r| defined.get(&Reg::S(r))) == Some(&Defined::HeapBufferWord(k)))
     {
-        return Err("direct: incomplete raster heap buffer descriptor".into());
+        return Err(format!("direct: incomplete raster heap buffer descriptor at s{base}"));
     }
     Ok(())
 }
@@ -468,7 +493,7 @@ fn check_descriptor(base: u8, words: u8, defined: &BTreeMap<Reg, Defined>) -> Re
             *word == Defined::Descriptor(k) || words == 4 && k == 2 && *word == Defined::BufferCount
         })
     }) {
-        return Err("direct: incomplete raster buffer descriptor".into());
+        return Err(format!("direct: incomplete raster buffer descriptor at s{base}"));
     }
     Ok(())
 }

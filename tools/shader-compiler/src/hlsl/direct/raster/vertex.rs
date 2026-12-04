@@ -502,7 +502,7 @@ pub(super) fn vector_arms(
         l.body.add_edge(path, join);
     }
     let [mut left, right] = results;
-    branch::merge_defs(&mut left, &right, &BTreeSet::new());
+    branch::merge_defs(&mut left, &right, &BTreeSet::new(), false);
     // A lane cannot infer the wave's final VCC or the nonempty SCC from
     // the arm it took. A later scalar branch must establish its predicate.
     left.retain(|reg, _| !scalar_writes.contains(reg));

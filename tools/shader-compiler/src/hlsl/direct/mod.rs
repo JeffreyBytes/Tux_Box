@@ -235,6 +235,12 @@ struct Lowering<'e, 'a> {
     unmasked_pixel_output: bool,
     /// The instruction being lowered (`Emitter::cur_idx`).
     current: usize,
+    /// Publication generation for mesh first-lane broadcasts through LDS.
+    mesh_broadcast_gen: u32,
+    /// Publication generation for mesh wave-wide VCC votes through LDS.
+    mesh_vote_gen: u32,
+    /// Group thread index for a mesh program (`flattenedThreadIdInGroup`).
+    mesh_lane: Option<Value>,
     /// `tb_swizzle`, the group's exchange array, once made (`walk`).
     swizzle: Option<Value>,
     /// The resources of the instruction lowered as one candidate of a
@@ -318,6 +324,9 @@ impl<'e, 'a> Lowering<'e, 'a> {
             nonuniform: BTreeSet::new(),
             unmasked_pixel_output: false,
             current: 0,
+            mesh_broadcast_gen: 0,
+            mesh_vote_gen: 0,
+            mesh_lane: None,
             swizzle: None,
             res_override: None,
             ray_attributes: BTreeMap::new(),
@@ -855,12 +864,12 @@ impl<'e, 'a> Lowering<'e, 'a> {
         }
         let handle_ty = self.dx.t.handle;
         let create = self.dx.create_call(resource);
-        let created = self.body.push(0, create, Some(handle_ty));
+        let created = self.body.push_prologue(create, Some(handle_ty));
         let annotate = self.dx.annotate_call(created, resource.kind);
         if matches!(resource.kind, Kind::Raw | Kind::RawUav | Kind::Structured { .. }) {
             self.dx.uses_raw_buffers();
         }
-        let h = self.body.push(0, annotate, Some(handle_ty));
+        let h = self.body.push_prologue(annotate, Some(handle_ty));
         self.handles.insert(resource, h);
         self.dx.resources.push((resource, h));
         h

@@ -229,6 +229,30 @@ impl Body {
         Value::Result(id)
     }
 
+    /// Append to the entry block, staying before its terminator. Lazy
+    /// `createHandle` calls belong in the prologue; after a later fork they
+    /// must not hide that branch from the reverse-postorder walk.
+    pub(super) fn push_prologue(&mut self, inst: Instruction, ty: Option<TypeId>) -> Value {
+        let before_end = self.blocks[0].code.last().copied().is_some_and(|i| {
+            matches!(
+                self.insts[i as usize].0,
+                Instruction::Branch(_)
+                    | Instruction::CondBranch(..)
+                    | Instruction::Return(_)
+                    | Instruction::Unreachable
+            )
+        });
+        let id = u32::try_from(self.insts.len()).expect("fewer than 2^32 instructions");
+        self.insts.push((inst, ty));
+        if before_end {
+            let at = self.blocks[0].code.len() - 1;
+            self.blocks[0].code.insert(at, id);
+        } else {
+            self.blocks[0].code.push(id);
+        }
+        Value::Result(id)
+    }
+
     pub(super) fn write(&mut self, reg: Reg, block: usize, value: Value) {
         if let Some((table, slot)) = self.table_slot(reg) {
             let at = self.table_word(block, &table, table.index[slot]);

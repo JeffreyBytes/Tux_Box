@@ -189,7 +189,7 @@ impl QuadExec {
             defined.insert(dst, Defined::Word);
         }
         // The complementary survivors kept their incoming VGPR words.
-        branch::merge_defs(defined, &entry, &BTreeSet::new());
+        branch::merge_defs(defined, &entry, &BTreeSet::new(), false);
         self.exec = survivors;
         self.survivor_restore = None;
         l.body.write(Reg::ExecLo, block, survivors.bit);

@@ -773,3 +773,51 @@ fn sampler_waterfall_ignores_leading_null_moves() {
     assert_eq!(reads, [7, 8, 9, 10]);
     assert_eq!(body[sample].mnemonic, "image_sample_lz");
 }
+
+#[test]
+fn host_layout_rewrites_a_title_table_register() {
+    use tuxbox_dxbc::rootsig::{RootParam, RootParamKind, RootRange, RootSig};
+
+    let mut program = vec![0; 0x100];
+    program[..8].copy_from_slice(b"FSSM\x01\x01\0\0");
+    for (field, count, rows) in [
+        (0xe8, 0xf8, [[3, 16, 1, 7, 0x109u32], [0, 0, 2, 500, 0x20a]]),
+        (0xf0, 0xfc, [[0x300, 16, 7, 64, 0x10904], [2, 0, 500, 0, 0x20a04]]),
+    ] {
+        let offset = (program.len() - 16) as u64;
+        program[field..field + 8].copy_from_slice(&offset.to_le_bytes());
+        program[count..count + 4].copy_from_slice(&2u32.to_le_bytes());
+        program.extend(rows.into_iter().flatten().flat_map(u32::to_le_bytes));
+    }
+    let size = (program.len() - 16) as u32;
+    program[8..12].copy_from_slice(&size.to_le_bytes());
+    let table = RootParam {
+        visibility: 0,
+        kind: RootParamKind::Table(vec![RootRange {
+            range_type: 0,
+            num: 1,
+            base_register: 4,
+            space: 1,
+            offset_in_table: 0,
+        }]),
+    };
+    let constants = RootParam { visibility: 0, kind: RootParamKind::Constants { register: 500, space: 0, num32: 2 } };
+    let mut ex = heap_extract(&[], 0, &[]);
+    ex.fssm = program;
+    ex.resources = vec![
+        crate::psv::PsvResource { res_type: 5, space: 1, lower: 7, upper: 7 },
+        crate::psv::PsvResource { res_type: 2, space: 0, lower: 500, upper: 500 },
+    ];
+    ex.root_sig = Some(RootSig {
+        version: 2,
+        flags: 0,
+        params: vec![table.clone(), table, constants],
+        num_static_samplers: 0,
+        static_samplers: Vec::new(),
+    });
+    let guest = crate::hlsl::mesh_bindings::read(&ex).unwrap();
+    assert!(!guest.replacements.is_empty());
+    let host = crate::hlsl::mesh_bindings::host_layout(&ex).unwrap();
+    assert!(host.replacements.is_empty());
+    assert_eq!(host.tables[&(17, 64)].register, 7);
+}

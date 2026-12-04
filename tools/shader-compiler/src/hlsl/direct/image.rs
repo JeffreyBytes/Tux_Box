@@ -1052,8 +1052,8 @@ impl Lowering<'_, '_> {
         let w0 = ins.raw.first().copied().unwrap_or(0);
         let w1 = ins.raw.get(1).copied().unwrap_or(0);
         let (a16, d16) = ((w1 >> 30) & 1 != 0, (w1 >> 31) & 1 != 0);
-        if (w0 >> 16) & 3 != 0 || a16 || d16 {
-            return Err(format!("direct: heap {m} with TFE, LWE, A16 or D16 not ported"));
+        if (w0 >> 16) & 3 != 0 || a16 {
+            return Err(format!("direct: heap {m} with TFE, LWE or A16 not ported"));
         }
         let seen = em.heap_load_ty.get(&i).copied();
         if em.pixel_heap && !em.pixel_float_texel_loads.contains(&i) {
@@ -1115,16 +1115,22 @@ impl Lowering<'_, '_> {
         let loaded = self.body.push(block, call, Some(ret));
         let ty = if float { self.dx.t.f32 } else { i32 };
         let Opnd::Vgpr(vd) = ins.dst[0] else { return Err("direct: bad vdata".into()) };
-        let mut n = 0u8;
-        for ch in 0..4u32 {
-            if (ins.aux.mask >> ch) & 1 == 0 {
-                continue;
-            }
-            let v = self.body.push(block, Instruction::ExtractValue(loaded, vec![ch]), Some(ty));
+        let chans: Vec<Value> = (0..4u32)
+            .filter(|ch| (ins.aux.mask >> *ch) & 1 != 0)
+            .map(|ch| self.body.push(block, Instruction::ExtractValue(loaded, vec![ch]), Some(ty)))
+            .collect();
+        if d16 {
+            return if uint || int {
+                self.write_integer_d16(block, vd, &chans, int)
+            } else {
+                self.write_d16(block, vd, &chans)
+            };
+        }
+        for (n, v) in chans.into_iter().enumerate() {
             let v = if float { self.as_bits(block, v) } else { v };
             let v = self.select(block, active, v, zero);
+            let n = u8::try_from(n).map_err(|_| "direct: data past v255")?;
             self.write_vector(block, &Opnd::Vgpr(vd.checked_add(n).ok_or("direct: data past v255")?), v)?;
-            n += 1;
         }
         Ok(block)
     }

@@ -189,7 +189,7 @@ mod mesh_bindings;
 mod mesh_exports;
 mod mesh_launch;
 mod mesh_lds;
-mod mesh_min_waterfall;
+pub(crate) mod mesh_min_waterfall;
 mod micropoly;
 mod mixed_lane;
 mod mubuf_offsets;
@@ -673,6 +673,9 @@ enum FieldRead {
     /// Words 1 to 3 from `first`: a texture's width and height (`dim` as the
     /// image instructions record it), of `tex<slot>` or `uav<slot>`.
     TextureSize { first: u8, uav: bool, slot: u32, dim: u32 },
+    /// Words 1 to 3 from `first`: the same encoding, of the heap texture whose
+    /// index `first` holds, with `dim` as the image instructions record it.
+    HeapTextureSize { first: u8, dim: u32 },
     /// Word 2 from `first`: a buffer's record count; `kind` 0 typed, 1 raw, 2 structured.
     BufferCount { first: u8, uav: bool, slot: u32, kind: u32 },
 }

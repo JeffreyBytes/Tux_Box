@@ -163,7 +163,7 @@ pub(super) mod tests;
 /// either `s = readfirstlane(v); cmpx_eq(s, v); ...; exec = andn2_wrexec(left); loop while exec`
 /// or `s = readfirstlane(v); m = cmp_eq(s, v); m = and_saveexec(m); ...; exec ^= m; loop while exec`.
 /// A lane runs the rest only when `s` is its own `v`, so it can read its own.
-pub(super) fn waterfall_reads(body: &[Insn]) -> BTreeSet<usize> {
+pub(crate) fn waterfall_reads(body: &[Insn]) -> BTreeSet<usize> {
     let mut found = BTreeSet::new();
     for (head, back) in super::mesh::loops(body) {
         let closes =
@@ -213,4 +213,56 @@ pub(super) fn waterfall_reads(body: &[Insn]) -> BTreeSet<usize> {
         }
     }
     found
+}
+
+/// Compare, EXEC update and loop-back of a recognized waterfall. Each mesh
+/// thread already holds its own index, so those instructions are not lowered.
+pub(crate) fn waterfall_skip(body: &[Insn]) -> BTreeSet<usize> {
+    let own = waterfall_reads(body);
+    let mut skip = BTreeSet::new();
+    for (head, back) in super::mesh::loops(body) {
+        let closes =
+            |name: &str| body[back].mnemonic == "s_cbranch_execnz" && back > head && body[back - 1].mnemonic == name;
+        let wrexec = closes("s_andn2_wrexec_b64");
+        let xor = closes("s_xor_b64") && body[back - 1].dst == [Opnd::ExecLo];
+        if !wrexec && !xor {
+            continue;
+        }
+        let mut used = false;
+        for &i in &own {
+            if i < head || i >= back {
+                continue;
+            }
+            let read = &body[i];
+            let ([s @ Opnd::Sgpr(_)], [v @ Opnd::Vgpr(_)]) = (read.dst.as_slice(), read.src.as_slice()) else {
+                continue;
+            };
+            let compare = body[i + 1..back]
+                .iter()
+                .position(|op| {
+                    !(op.mnemonic == "v_readfirstlane_b32"
+                        || op.mnemonic == "v_nop"
+                        || op.enc == Enc::Sopp && Emitter::branch_cond(op.op).is_none())
+                        && (op.mnemonic.starts_with("v_cmpx") || op.enc != Enc::Smem || op.src.contains(s))
+                })
+                .map(|at| i + 1 + at);
+            let Some(at) = compare else {
+                continue;
+            };
+            let op = &body[at];
+            if op.aux.sdwa.is_some() || op.src.len() < 2 || (op.src[..2] != [*s, *v] && op.src[..2] != [*v, *s]) {
+                continue;
+            }
+            skip.insert(at);
+            if xor {
+                skip.insert(at + 1);
+            }
+            used = true;
+        }
+        if used {
+            skip.insert(back - 1);
+            skip.insert(back);
+        }
+    }
+    skip
 }

@@ -57,6 +57,11 @@ pub(super) struct State {
     pub bary_overwritten: bool,
     pub discard: Option<Value>,
     pub packs: HashMap<usize, [Value; 2]>,
+    /// SGPR holding the vertex count that last narrowed mesh EXEC, if any.
+    pub mesh_count: Option<u8>,
+    /// True after the vertex-count empty-wave skip. Nested `s_cbranch_execz`
+    /// then falls through; vector writes stay EXEC-gated.
+    pub mesh_in_region: bool,
 }
 
 pub(super) struct Scope {
@@ -74,15 +79,22 @@ impl Scope {
         if target <= start {
             return Err("direct: backward uniform raster branch".into());
         }
+        let mut block = block;
         let flag = if branch.mnemonic.starts_with("s_cbranch_vcc") {
-            if state.defined.get(&Reg::VccLo) == Some(&Defined::VertexPredicate { word: 0, uniform: true }) {
-                l.body.read(Reg::VccLo, block)
-            } else {
-                state
+            match state.defined.get(&Reg::VccLo) {
+                Some(&Defined::VertexPredicate { word: 0, uniform: true }) => l.body.read(Reg::VccLo, block),
+                Some(&Defined::VertexPredicate { word: 0, uniform: false }) if l.mesh_lane.is_some() => {
+                    let lane = l.mesh_lane.expect("mesh lane");
+                    let bit = l.body.read(Reg::VccLo, block);
+                    let (next, any) = l.mesh_wave_any(block, lane, bit)?;
+                    block = next;
+                    any
+                }
+                _ => state
                     .quad
                     .as_ref()
                     .and_then(|q| q.uniform_vcc(l, block, &state.defined))
-                    .ok_or_else(|| format!("direct: VCC branch needs a uniform mask at {:#x}", branch.offset))?
+                    .ok_or_else(|| format!("direct: VCC branch needs a uniform mask at {:#x}", branch.offset))?,
             }
         } else if state.defined.contains_key(&Reg::Scc) {
             l.body.read(Reg::Scc, block)
@@ -171,7 +183,18 @@ impl Scope {
         let mesh = l.em.ex.stage == crate::Stage::Mesh;
         state.defined.retain(|r, v| {
             !written.contains(r)
-                || matches!(v, Defined::Word | Defined::LowHalf | Defined::HeapSamplerWord(..))
+                || matches!(
+                    v,
+                    Defined::Word
+                        | Defined::LowHalf
+                        | Defined::HeapSamplerWord(..)
+                        | Defined::Descriptor(_)
+                        | Defined::HeapBufferWord(_)
+                        | Defined::HeapDescriptor(_)
+                        | Defined::BufferCount
+                        | Defined::VertexExec(_)
+                        | Defined::VertexPredicate { .. }
+                )
                 || mesh
                     && matches!(
                         v,
@@ -201,7 +224,8 @@ impl Scope {
             left.remember_full_exec(&state.defined);
             right.remember_full_exec(&self.other_arm.defined);
         }
-        merge_defs(&mut state.defined, &self.other_arm.defined, &written);
+        let keep_vgprs = l.em.ex.stage == crate::Stage::Mesh;
+        merge_defs(&mut state.defined, &self.other_arm.defined, &written, keep_vgprs);
         l.body.push(block, Instruction::Branch(self.after.try_into().expect("raster block")), None);
         l.body.add_edge(block, self.after);
         l.body.seal(self.after);
@@ -249,12 +273,42 @@ impl Forward {
     }
 }
 
-pub(super) fn merge_defs(live: &mut BTreeMap<Reg, Defined>, skipped: &BTreeMap<Reg, Defined>, written: &BTreeSet<Reg>) {
+pub(super) fn merge_defs(
+    live: &mut BTreeMap<Reg, Defined>,
+    skipped: &BTreeMap<Reg, Defined>,
+    written: &BTreeSet<Reg>,
+    keep_new_vgprs: bool,
+) {
     live.retain(|reg, value| {
-        let Some(prior) = skipped.get(reg) else { return false };
+        let Some(prior) = skipped.get(reg) else {
+            return keep_new_vgprs
+                && matches!(reg, Reg::V(_))
+                && matches!(value, Defined::Word | Defined::WaveUniform | Defined::LowHalf);
+        };
         match (*value, *prior) {
             (Defined::WaveUniform, Defined::WaveUniform) => true,
             (Defined::Word | Defined::WaveUniform, Defined::Word) | (Defined::Word, Defined::WaveUniform) => {
+                *value = Defined::Word;
+                true
+            }
+            // A then-arm may overwrite a descriptor field with a buffer load.
+            // The join is a number: later AND/compare uses either bit pattern.
+            (
+                Defined::Word | Defined::WaveUniform,
+                Defined::Descriptor(_)
+                | Defined::HeapDescriptor(_)
+                | Defined::HeapBufferWord(_)
+                | Defined::BufferCount
+                | Defined::MeshHeapUpper,
+            )
+            | (
+                Defined::Descriptor(_)
+                | Defined::HeapDescriptor(_)
+                | Defined::HeapBufferWord(_)
+                | Defined::BufferCount
+                | Defined::MeshHeapUpper,
+                Defined::Word | Defined::WaveUniform,
+            ) => {
                 *value = Defined::Word;
                 true
             }
@@ -264,7 +318,36 @@ pub(super) fn merge_defs(live: &mut BTreeMap<Reg, Defined>, skipped: &BTreeMap<R
                 true
             }
             (a @ Defined::HeapSamplerWord(..), b) => a == b,
+            (Defined::Descriptor(a), Defined::Descriptor(b))
+            | (Defined::HeapBufferWord(a), Defined::HeapBufferWord(b))
+            | (Defined::HeapDescriptor(a), Defined::HeapDescriptor(b))
+            | (Defined::VertexExec(a), Defined::VertexExec(b))
+                if a == b =>
+            {
+                true
+            }
+            (Defined::VertexPredicate { word: a, uniform: ua }, Defined::VertexPredicate { word: b, uniform: ub })
+                if a == b =>
+            {
+                *value = Defined::VertexPredicate { word: a, uniform: ua && ub };
+                true
+            }
+            (Defined::BufferCount, Defined::BufferCount) => true,
             (a, b) => a == b && !written.contains(reg),
         }
     });
+}
+
+#[cfg(test)]
+mod merge_numeric {
+    use super::*;
+
+    #[test]
+    fn a_loaded_word_joins_a_descriptor_field() {
+        let mut live = BTreeMap::from([(Reg::S(1), Defined::Word)]);
+        let skipped = BTreeMap::from([(Reg::S(1), Defined::Descriptor(1))]);
+        let written = BTreeSet::from([Reg::S(1)]);
+        merge_defs(&mut live, &skipped, &written, true);
+        assert!(matches!(live.get(&Reg::S(1)), Some(Defined::Word)));
+    }
 }
